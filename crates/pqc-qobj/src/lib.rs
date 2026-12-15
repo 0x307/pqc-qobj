@@ -20,11 +20,12 @@ use thiserror::Error;
 
 pub use codec::{
     FLAG_CHAIN_LEDGER, FLAG_CIPHER_AES256GCM, FLAG_COMPRESSED_LZ4, FLAG_DP_BUCKET_PAD,
-    FLAG_EPOCH_KEK, FLAG_STREAMING_TRAILER, FLAG_TENANT_SCOPE, QOBJ_COMPACT_HEADER_BYTES,
-    QOBJ_HEADER_BYTES, QOBJ_MAGIC, QOBJ_TRAILER_BYTES, QOBJ_TRAILER_MAGIC, QOBJ_VERSION,
-    QOBJ_VERSION_V2, QobjHeader, QobjStreamWriter, QobjTrailer, compute_padded_len,
-    decrypt_physical_blocks_for_range, open_bytes, open_bytes_with_epoch, open_bytes_with_fdek,
-    open_stream, seal_bytes, seal_bytes_with_epoch, seal_stream_seekable,
+    FLAG_EPOCH_KEK, FLAG_STREAMING_TRAILER, FLAG_TENANT_SCOPE, FLAG_TREE_SHA3,
+    QOBJ_COMPACT_HEADER_BYTES, QOBJ_HEADER_BYTES, QOBJ_MAGIC, QOBJ_TRAILER_BYTES,
+    QOBJ_TRAILER_MAGIC, QOBJ_VERSION, QOBJ_VERSION_V2, QobjHeader, QobjStreamWriter, QobjTrailer,
+    compute_padded_len, compute_tree_sha3_256, decrypt_physical_blocks_for_range, open_bytes,
+    open_bytes_with_epoch, open_bytes_with_fdek, open_stream, seal_bytes, seal_bytes_with_epoch,
+    seal_stream_seekable,
 };
 pub use crypto::{
     AEAD_TAG_BYTES, CipherSuite, EpochKek, ML_KEM_1024_CT_BYTES, path_commitment, random_bytes,

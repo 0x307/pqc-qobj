@@ -57,6 +57,10 @@ pub const FLAG_CIPHER_AES256GCM: u16 = 1 << 4;
 pub const FLAG_EPOCH_KEK: u16 = 1 << 5;
 /// Header flag (`v2`): unknown-length streaming multipart object closed by a 96-byte `QobjTrailer`.
 pub const FLAG_STREAMING_TRAILER: u16 = 1 << 6;
+/// Header flag (`v2`): `plaintext_sha3_256` is a parallel FIPS 202 `SHA3-256` block-tree root
+/// (`SHA3-256("PQC_QOBJ_TREE_SHA3_V2" || block_count_le || leaf_0 || ...)`), enabling multi-GiB/s
+/// parallel hashing & verification across all CPU cores.
+pub const FLAG_TREE_SHA3: u16 = 1 << 7;
 
 const PARALLEL_BLOCK_THRESHOLD: u64 = 4;
 
@@ -185,6 +189,11 @@ impl QobjHeader {
     #[inline]
     pub const fn is_streaming_trailer(&self) -> bool {
         (self.flags & FLAG_STREAMING_TRAILER) != 0
+    }
+
+    #[inline]
+    pub const fn is_tree_sha3(&self) -> bool {
+        (self.flags & FLAG_TREE_SHA3) != 0
     }
 
     #[inline]
@@ -496,6 +505,50 @@ pub fn compute_padded_len(stored_len: u64, block_size: u32, policy: BucketPolicy
     }
 }
 
+/// Parallel FIPS 202 `SHA3-256` block-tree root over `plaintext` chunked by `block_size`.
+pub fn compute_tree_sha3_256(plaintext: &[u8], block_size: usize) -> [u8; 32] {
+    if plaintext.is_empty() {
+        let mut root = Sha3_256::new();
+        root.update(b"PQC_QOBJ_TREE_SHA3_V2");
+        root.update(0u64.to_le_bytes());
+        return root.finalize().into();
+    }
+    let chunks: Vec<&[u8]> = plaintext.chunks(block_size).collect();
+    let leaves: Vec<[u8; 32]> = if chunks.len() as u64 >= PARALLEL_BLOCK_THRESHOLD {
+        chunks
+            .into_par_iter()
+            .map(|c| Sha3_256::digest(c).into())
+            .collect()
+    } else {
+        chunks
+            .into_iter()
+            .map(|c| Sha3_256::digest(c).into())
+            .collect()
+    };
+    let mut root = Sha3_256::new();
+    root.update(b"PQC_QOBJ_TREE_SHA3_V2");
+    root.update((leaves.len() as u64).to_le_bytes());
+    for leaf in &leaves {
+        root.update(leaf);
+    }
+    root.finalize().into()
+}
+
+enum PayloadRef<'a> {
+    Borrowed(&'a [u8]),
+    Owned(Zeroizing<Vec<u8>>),
+}
+
+impl<'a> PayloadRef<'a> {
+    #[inline]
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Borrowed(s) => s,
+            Self::Owned(v) => v.as_slice(),
+        }
+    }
+}
+
 fn seal_blocks_into_body(
     header: &QobjHeader,
     fdek: &[u8; 32],
@@ -505,9 +558,21 @@ fn seal_blocks_into_body(
     let total_blocks = header.total_blocks();
     let cipher_suite = header.cipher_suite();
     let stored_len = header.stored_len;
+    let hdr_bytes = header.to_bytes_vec();
+    let total_phys = header.total_physical_bytes() as usize;
 
-    let encrypt_one = |blk_idx: u64| -> Result<Vec<u8>> {
-        let blk_start = (blk_idx as usize) * bs;
+    let mut out = vec![0u8; total_phys];
+    out[..hdr_bytes.len()].copy_from_slice(&hdr_bytes);
+    if total_blocks == 0 {
+        return Ok(out);
+    }
+
+    let stride = bs + AEAD_TAG_BYTES;
+    let body = &mut out[hdr_bytes.len()..];
+
+    let encrypt_slot = |(blk_idx_usize, dst_slot): (usize, &mut [u8])| -> Result<()> {
+        let blk_idx = blk_idx_usize as u64;
+        let blk_start = blk_idx_usize * bs;
         let blk_logical_len = header.block_logical_len(blk_idx) as usize;
         let is_pad_block = blk_start as u64 >= stored_len;
 
@@ -535,49 +600,44 @@ fn seal_blocks_into_body(
             header.flags,
             is_pad_block,
         );
-        seal_block_with_cipher(cipher_suite, &blk_key, &blk_nonce, &aad, block_pt)
+        let ct = seal_block_with_cipher(cipher_suite, &blk_key, &blk_nonce, &aad, block_pt)?;
+        dst_slot[..ct.len()].copy_from_slice(&ct);
+        Ok(())
     };
 
-    let encrypted_blocks: Vec<Vec<u8>> = if total_blocks >= PARALLEL_BLOCK_THRESHOLD {
-        (0..total_blocks)
-            .into_par_iter()
-            .map(encrypt_one)
-            .collect::<Result<Vec<_>>>()?
+    if total_blocks >= PARALLEL_BLOCK_THRESHOLD {
+        body.par_chunks_mut(stride)
+            .enumerate()
+            .try_for_each(encrypt_slot)?;
     } else {
-        (0..total_blocks)
-            .map(encrypt_one)
-            .collect::<Result<Vec<_>>>()?
-    };
-
-    let mut out = Vec::with_capacity(header.total_physical_bytes() as usize);
-    out.extend_from_slice(&header.to_bytes_vec());
-    for ct in encrypted_blocks {
-        out.extend_from_slice(&ct);
+        body.chunks_mut(stride)
+            .enumerate()
+            .try_for_each(encrypt_slot)?;
     }
+
     Ok(out)
 }
 
-fn prepare_payload_and_flags(
-    plaintext: &[u8],
+fn prepare_payload_and_flags<'a>(
+    plaintext: &'a [u8],
     config: &QobjConfig,
     use_epoch_kek: bool,
-) -> Result<(Zeroizing<Vec<u8>>, [u8; 32], u16, u16, u64)> {
+) -> Result<(PayloadRef<'a>, [u8; 32], u16, u16, u64)> {
     config.validate()?;
-    let plaintext_sha3_256: [u8; 32] = Sha3_256::digest(plaintext).into();
 
-    let (stored_payload, compressed_flag): (Zeroizing<Vec<u8>>, bool) = match config.compression {
-        CompressionMode::None => (Zeroizing::new(plaintext.to_vec()), false),
+    let (stored_payload, compressed_flag): (PayloadRef<'a>, bool) = match config.compression {
+        CompressionMode::None => (PayloadRef::Borrowed(plaintext), false),
         CompressionMode::Lz4 => {
             let compressed = lz4_flex::block::compress_prepend_size(plaintext);
             if compressed.len() < plaintext.len() {
-                (Zeroizing::new(compressed), true)
+                (PayloadRef::Owned(Zeroizing::new(compressed)), true)
             } else {
-                (Zeroizing::new(plaintext.to_vec()), false)
+                (PayloadRef::Borrowed(plaintext), false)
             }
         }
     };
 
-    let stored_len = stored_payload.len() as u64;
+    let stored_len = stored_payload.as_slice().len() as u64;
     let padded_len = compute_padded_len(stored_len, config.block_size, config.bucket_policy);
 
     let mut flags = config.extra_flags;
@@ -594,10 +654,18 @@ fn prepare_payload_and_flags(
         flags |= FLAG_EPOCH_KEK;
     }
 
-    let version = if use_epoch_kek || config.cipher_suite == CipherSuite::Aes256Gcm {
+    let is_v2 = use_epoch_kek || config.cipher_suite == CipherSuite::Aes256Gcm;
+    let version = if is_v2 {
+        flags |= FLAG_TREE_SHA3;
         QOBJ_VERSION_V2
     } else {
         QOBJ_VERSION
+    };
+
+    let plaintext_sha3_256: [u8; 32] = if is_v2 {
+        compute_tree_sha3_256(plaintext, config.block_size as usize)
+    } else {
+        Sha3_256::digest(plaintext).into()
     };
 
     Ok((stored_payload, plaintext_sha3_256, version, flags, padded_len))
@@ -623,7 +691,7 @@ pub fn seal_bytes(
         flags,
         block_size: config.block_size,
         plaintext_len: plaintext.len() as u64,
-        stored_len: stored_payload.len() as u64,
+        stored_len: stored_payload.as_slice().len() as u64,
         padded_len,
         plaintext_sha3_256,
         nonce_seed,
@@ -635,7 +703,7 @@ pub fn seal_bytes(
     let prefix = header.encode_prefix_vec();
     header.header_mac = compute_header_mac(&fdek, &prefix);
 
-    let out = seal_blocks_into_body(&header, &fdek, &stored_payload)?;
+    let out = seal_blocks_into_body(&header, &fdek, stored_payload.as_slice())?;
     Ok((header, out))
 }
 
@@ -658,7 +726,7 @@ pub fn seal_bytes_with_epoch(
         flags,
         block_size: config.block_size,
         plaintext_len: plaintext.len() as u64,
-        stored_len: stored_payload.len() as u64,
+        stored_len: stored_payload.as_slice().len() as u64,
         padded_len,
         plaintext_sha3_256,
         nonce_seed,
@@ -670,7 +738,7 @@ pub fn seal_bytes_with_epoch(
     let prefix = header.encode_prefix_vec();
     header.header_mac = compute_header_mac(&fdek, &prefix);
 
-    let out = seal_blocks_into_body(&header, &fdek, &stored_payload)?;
+    let out = seal_blocks_into_body(&header, &fdek, stored_payload.as_slice())?;
     Ok((header, out))
 }
 
@@ -1195,7 +1263,11 @@ pub fn open_bytes_with_fdek(
         )));
     }
 
-    let actual_sha: [u8; 32] = Sha3_256::digest(&*plaintext).into();
+    let actual_sha: [u8; 32] = if header.is_tree_sha3() {
+        compute_tree_sha3_256(&plaintext, header.block_size as usize)
+    } else {
+        Sha3_256::digest(&*plaintext).into()
+    };
     if !ct_eq_32(&actual_sha, &header.plaintext_sha3_256) {
         return Err(QobjError::TamperDetected(
             "QOBJ whole-object SHA3-256 verification failed".into(),
