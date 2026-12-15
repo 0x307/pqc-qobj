@@ -1,0 +1,32 @@
+[package]
+name = "pqc-qobj"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+homepage.workspace = true
+repository.workspace = true
+documentation = "https://docs.rs/pqc-qobj"
+keywords = ["post-quantum", "object-storage", "ml-kem", "streaming", "privacy"]
+categories = ["cryptography", "filesystem", "encoding"]
+description = "QOBJ v1/v2 — 100% Pure Post-Quantum random-access, parallel, streaming block-encrypted object container (ML-KEM-1024 + KMAC256 + XChaCha20-Poly1305 / HW AES-256-GCM + Epoch-KEK + coarse DP buckets + RS self-healing)."
+
+[dependencies]
+aes-gcm.workspace = true
+chacha20poly1305.workspace = true
+hex.workspace = true
+lz4_flex.workspace = true
+pqc-certs.workspace = true
+pqc-kem.workspace = true
+pqc-privacy.workspace = true
+rand.workspace = true
+rayon.workspace = true
+serde.workspace = true
+sha3.workspace = true
+subtle.workspace = true
+thiserror.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

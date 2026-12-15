@@ -1,0 +1,811 @@
+#![forbid(unsafe_code)]
+
+//! `pqc-object-store` — Pure Post-Quantum `object_store::ObjectStore` decorator & S3-equivalent
+//! HTTP/2 gateway over `pqc-qobj` (`QOBJ v1 / v2`).
+//!
+//! Part of the **Hx4 Open-Source Primitives** (`https://hx4.io/crates`) — built by `0x307`.
+//!
+//! Key capabilities:
+//! - **$O(1)$ random-access `get_range` / `get_ranges`** (including on streamed objects)
+//! - **1-RTT coalesced cold full-object reads** (eliminating 3-RTT `head` + `header` + `body` overhead)
+//! - **True $O(\text{BlockSize})$ streaming `MultipartUpload`** (no full-object RAM buffering!)
+//! - **Epoch-KEK `QOBJ v2` fast-path** (`192 B` header, < 1 µs KDF) + hardware `AES-256-GCM`
+//! - **Atomic conditional writes (`PutMode::Create` / `PutMode::Update`)** for SlateDB / Iceberg fencing
+//! - **S3-equivalent HTTP gateway (`s3_gateway`)** for Kafka, Redpanda, Flink, Iceberg, Trino & DuckDB
+
+pub mod cache;
+#[cfg(feature = "s3-gateway")]
+pub mod s3_gateway;
+
+use std::fmt;
+use std::ops::Range;
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use bytes::Bytes;
+use futures::StreamExt;
+use futures::stream::BoxStream;
+use object_store::path::Path;
+use object_store::{
+    Attributes, CopyMode, CopyOptions, GetOptions, GetRange, GetResult, GetResultPayload,
+    ListResult, MultipartUpload, ObjectMeta, ObjectStore, ObjectStoreExt, PutMode,
+    PutMultipartOptions, PutOptions, PutPayload, PutResult, UploadPart,
+};
+use parking_lot::RwLock;
+use pqc_kem::fips203::MlKem1024Keypair;
+use pqc_qobj::{
+    EpochKek, QOBJ_COMPACT_HEADER_BYTES, QOBJ_HEADER_BYTES, QOBJ_TRAILER_BYTES, QobjConfig,
+    QobjError, QobjHeader, QobjStreamWriter, QobjTrailer, decrypt_physical_blocks_for_range,
+    open_bytes_with_fdek, seal_bytes, seal_bytes_with_epoch,
+};
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+use zeroize::Zeroizing;
+
+pub use cache::{CachedQobjHeader, EncryptedBlockCache, ZeroizingHeaderCache};
+#[cfg(feature = "s3-gateway")]
+pub use s3_gateway::s3_router;
+
+/// Backward-compatible type alias for existing `aytchos-slate` callers.
+pub type AytchosObjectStore = PqcObjectStore;
+
+#[derive(Debug, Error)]
+pub enum SlateStoreError {
+    #[error("QOBJ error: {0}")]
+    Qobj(#[from] QobjError),
+    #[error("object_store error: {0}")]
+    ObjectStore(#[from] object_store::Error),
+    #[error("vault or ephemeral cache key is locked/zeroized (fail-closed)")]
+    VaultLocked,
+}
+
+pub type Result<T> = std::result::Result<T, SlateStoreError>;
+
+/// High-level storage profile selecting optimal `QOBJ v1 / v2` defaults.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StoreProfile {
+    /// Deterministic blockchain ledger (`aethel-chain`): `16 KiB` blocks, zero padding.
+    Ledger,
+    /// Real-time graph/vector/OLAP data lake (`HelixDB` / `SlateDB`): `64 KiB` uncompressed blocks + coarse DP tiers.
+    DataLake,
+    /// High-throughput streaming data lake (Kafka / Redpanda / Flink / Iceberg): HW `AES-256-GCM`, `64 KiB` blocks, zero padding.
+    StreamingHighThroughput,
+    /// Cloud Drive / Mail files: `64 KiB` blocks, LZ4 compress-before-encrypt, coarse DP size tiers.
+    Drive,
+    /// Seekable media/archives: `64 KiB` uncompressed blocks + coarse DP size tiers.
+    DriveStreamable,
+}
+
+impl StoreProfile {
+    pub fn to_qobj_config(self, key_epoch_id: [u8; 32]) -> QobjConfig {
+        match self {
+            Self::Ledger => QobjConfig::chain_ledger(key_epoch_id),
+            Self::DataLake => QobjConfig::data_lake(key_epoch_id),
+            Self::StreamingHighThroughput => QobjConfig::streaming_high_throughput(key_epoch_id),
+            Self::Drive => QobjConfig::drive_file(key_epoch_id),
+            Self::DriveStreamable => QobjConfig::drive_streamable(key_epoch_id),
+        }
+    }
+}
+
+/// Configuration for [`PqcObjectStore`].
+#[derive(Clone, Debug)]
+pub struct AytchosStoreConfig {
+    pub qobj: QobjConfig,
+    /// Maximum number of unlocked `(QobjHeader, FDEK)` entries kept in `Zeroizing` RAM LRU.
+    pub header_cache_capacity: usize,
+}
+
+impl AytchosStoreConfig {
+    pub fn for_profile(profile: StoreProfile, key_epoch_id: [u8; 32]) -> Self {
+        Self {
+            qobj: profile.to_qobj_config(key_epoch_id),
+            header_cache_capacity: 4096,
+        }
+    }
+}
+
+fn to_os_err(
+    store: &'static str,
+    err: impl std::error::Error + Send + Sync + 'static,
+) -> object_store::Error {
+    object_store::Error::Generic {
+        store,
+        source: Box::new(err),
+    }
+}
+
+/// Pure Post-Quantum `object_store::ObjectStore` wrapper sealing every object in `QOBJ v1 / v2`.
+pub struct PqcObjectStore {
+    inner: Arc<dyn ObjectStore>,
+    kem_keypair: Arc<RwLock<Option<MlKem1024Keypair>>>,
+    epoch_kek: Arc<RwLock<Option<EpochKek>>>,
+    config: AytchosStoreConfig,
+    header_cache: Arc<ZeroizingHeaderCache>,
+}
+
+impl fmt::Debug for PqcObjectStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PqcObjectStore")
+            .field("inner", &self.inner)
+            .field("config", &self.config)
+            .finish()
+    }
+}
+
+impl fmt::Display for PqcObjectStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "PqcObjectStore(QOBJ-v1/v2 over {})", self.inner)
+    }
+}
+
+impl PqcObjectStore {
+    /// Wrap an underlying `ObjectStore` with Pure-PQ `QOBJ v1 / v2` encryption.
+    pub fn new(
+        inner: Arc<dyn ObjectStore>,
+        kem_keypair: MlKem1024Keypair,
+        config: AytchosStoreConfig,
+    ) -> Result<Self> {
+        config.qobj.validate()?;
+        let cap = config.header_cache_capacity;
+        Ok(Self {
+            inner,
+            kem_keypair: Arc::new(RwLock::new(Some(kem_keypair))),
+            epoch_kek: Arc::new(RwLock::new(None)),
+            config,
+            header_cache: Arc::new(ZeroizingHeaderCache::new(cap)),
+        })
+    }
+
+    /// Enable the high-IOPS `QOBJ v2` [`EpochKek`] fast-path (`192 B` compact header, < 1 µs KDF).
+    pub fn with_epoch_kek(self, epoch_kek: EpochKek) -> Self {
+        *self.epoch_kek.write() = Some(epoch_kek);
+        self
+    }
+
+    /// Rotate or install an active [`EpochKek`] at runtime.
+    pub fn set_epoch_kek(&self, epoch_kek: Option<EpochKek>) {
+        *self.epoch_kek.write() = epoch_kek;
+    }
+
+    pub fn inner_store(&self) -> &Arc<dyn ObjectStore> {
+        &self.inner
+    }
+
+    pub fn config(&self) -> &AytchosStoreConfig {
+        &self.config
+    }
+
+    /// Fail-closed lock & zeroize all in-RAM `ML-KEM-1024` secret keys, `EpochKek`, and cached FDEKs.
+    pub fn lock_and_zeroize(&self) {
+        self.header_cache.clear_and_zeroize();
+        *self.epoch_kek.write() = None;
+        *self.kem_keypair.write() = None;
+    }
+
+    pub fn is_locked(&self) -> bool {
+        self.kem_keypair.read().is_none()
+    }
+
+    fn seal_for_path(
+        &self,
+        location: &Path,
+        plaintext: &[u8],
+    ) -> object_store::Result<(QobjHeader, Vec<u8>)> {
+        if let Some(ref ek) = *self.epoch_kek.read() {
+            return seal_bytes_with_epoch(ek, location.as_ref(), plaintext, &self.config.qobj)
+                .map_err(|e| to_os_err("PqcObjectStore", e));
+        }
+        let guard = self.kem_keypair.read();
+        let kp = guard
+            .as_ref()
+            .ok_or_else(|| to_os_err("PqcObjectStore", SlateStoreError::VaultLocked))?;
+        let pk = kp.public_key();
+        seal_bytes(&pk, location.as_ref(), plaintext, &self.config.qobj)
+            .map_err(|e| to_os_err("PqcObjectStore", e))
+    }
+
+    fn unlock_header(
+        &self,
+        header: &QobjHeader,
+        location: &Path,
+    ) -> object_store::Result<Zeroizing<[u8; 32]>> {
+        if header.is_epoch_kek() {
+            let ek_guard = self.epoch_kek.read();
+            let ek = ek_guard
+                .as_ref()
+                .ok_or_else(|| to_os_err("PqcObjectStore", SlateStoreError::VaultLocked))?;
+            header
+                .verify_and_unlock_with_epoch(ek, location.as_ref())
+                .map_err(|e| to_os_err("PqcObjectStore", e))
+        } else {
+            let guard = self.kem_keypair.read();
+            let kp = guard
+                .as_ref()
+                .ok_or_else(|| to_os_err("PqcObjectStore", SlateStoreError::VaultLocked))?;
+            header
+                .verify_and_unlock(kp, location.as_ref())
+                .map_err(|e| to_os_err("PqcObjectStore", e))
+        }
+    }
+
+    fn make_cache_key(location: &Path, meta: &ObjectMeta) -> String {
+        match &meta.e_tag {
+            Some(etag) => format!("{}@{etag}", location.as_ref()),
+            None => format!(
+                "{}@{}",
+                location.as_ref(),
+                meta.last_modified.timestamp_nanos_opt().unwrap_or(0)
+            ),
+        }
+    }
+
+    /// Fetch and unlock the `QOBJ` header (and trailer if streaming) with `ZeroizingHeaderCache`.
+    async fn load_and_unlock_header(
+        &self,
+        location: &Path,
+        if_match: Option<&str>,
+    ) -> object_store::Result<(CachedQobjHeader, ObjectMeta)> {
+        let phys_meta = self.inner.head(location).await?;
+        if let Some(expected_etag) = if_match
+            && phys_meta.e_tag.as_deref() != Some(expected_etag)
+        {
+            return Err(object_store::Error::Precondition {
+                path: location.to_string(),
+                source: "ETag mismatch on conditional read".into(),
+            });
+        }
+
+        let cache_key = Self::make_cache_key(location, &phys_meta);
+        if let Some(cached) = self.header_cache.get(&cache_key) {
+            let mut logical_meta = phys_meta;
+            logical_meta.size = cached.header.plaintext_len;
+            return Ok((cached, logical_meta));
+        }
+
+        let fetch_len = (phys_meta.size).min(QOBJ_HEADER_BYTES as u64);
+        if fetch_len < QOBJ_COMPACT_HEADER_BYTES as u64 {
+            return Err(to_os_err(
+                "PqcObjectStore",
+                QobjError::InvalidFormat("object smaller than compact QOBJ header".into()),
+            ));
+        }
+        let hdr_bytes = self.inner.get_range(location, 0..fetch_len).await?;
+        let mut header = QobjHeader::parse_unverified(&hdr_bytes)
+            .map_err(|e| to_os_err("PqcObjectStore", e))?;
+        let fdek = self.unlock_header(&header, location)?;
+
+        if header.is_streaming_trailer() {
+            if phys_meta.size < header.header_bytes() as u64 + QOBJ_TRAILER_BYTES as u64 {
+                return Err(to_os_err(
+                    "PqcObjectStore",
+                    QobjError::TamperDetected("streaming QOBJ truncated before trailer".into()),
+                ));
+            }
+            let trailer_start = phys_meta.size - QOBJ_TRAILER_BYTES as u64;
+            let trailer_bytes = self
+                .inner
+                .get_range(location, trailer_start..phys_meta.size)
+                .await?;
+            let trailer = QobjTrailer::parse_and_verify(&trailer_bytes, &fdek)
+                .map_err(|e| to_os_err("PqcObjectStore", e))?;
+            header.apply_trailer(&trailer);
+        }
+
+        let cached = CachedQobjHeader { header, fdek };
+        self.header_cache.put(cache_key, cached.clone());
+
+        let mut logical_meta = phys_meta;
+        logical_meta.size = cached.header.plaintext_len;
+        Ok((cached, logical_meta))
+    }
+
+    fn resolve_logical_range(
+        range: &GetRange,
+        logical_len: u64,
+    ) -> object_store::Result<Range<u64>> {
+        match range {
+            GetRange::Bounded(r) => {
+                if r.start > r.end || r.start > logical_len {
+                    return Err(to_os_err(
+                        "PqcObjectStore",
+                        QobjError::RangeOutOfBounds {
+                            start: r.start,
+                            end: r.end,
+                            len: logical_len,
+                        },
+                    ));
+                }
+                Ok(r.start..r.end.min(logical_len))
+            }
+            GetRange::Offset(off) => {
+                if *off > logical_len {
+                    return Err(to_os_err(
+                        "PqcObjectStore",
+                        QobjError::RangeOutOfBounds {
+                            start: *off,
+                            end: logical_len,
+                            len: logical_len,
+                        },
+                    ));
+                }
+                Ok(*off..logical_len)
+            }
+            GetRange::Suffix(n) => {
+                let start = logical_len.saturating_sub(*n);
+                Ok(start..logical_len)
+            }
+        }
+    }
+}
+
+/// True $O(\text{BlockSize})$ streaming multipart uploader over `inner.put_multipart_opts()`.
+///
+/// Never buffers the full object in RAM: each `put_part()` immediately encrypts complete
+/// `block_size` chunks (in parallel via `rayon`) and streams them straight to the inner store.
+struct QobjMultipartUpload {
+    inner_upload: Box<dyn MultipartUpload>,
+    writer: Option<QobjStreamWriter>,
+    header_cache: Arc<ZeroizingHeaderCache>,
+    location: Path,
+}
+
+impl fmt::Debug for QobjMultipartUpload {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("QobjMultipartUpload")
+            .field("location", &self.location)
+            .finish()
+    }
+}
+
+#[async_trait]
+impl MultipartUpload for QobjMultipartUpload {
+    fn put_part(&mut self, data: PutPayload) -> UploadPart {
+        let Some(writer) = self.writer.as_mut() else {
+            return Box::pin(async {
+                Err(to_os_err(
+                    "PqcObjectStore",
+                    QobjError::InvalidInput("multipart upload already completed or aborted".into()),
+                ))
+            });
+        };
+
+        let mut encrypted_wire = Vec::new();
+        for chunk in data {
+            match writer.write_chunk(&chunk) {
+                Ok(bytes) => encrypted_wire.extend_from_slice(&bytes),
+                Err(e) => {
+                    return Box::pin(async move { Err(to_os_err("PqcObjectStore", e)) });
+                }
+            }
+        }
+        if encrypted_wire.is_empty() {
+            return Box::pin(async { Ok(()) });
+        }
+        self.inner_upload
+            .put_part(PutPayload::from_bytes(Bytes::from(encrypted_wire)))
+    }
+
+    async fn complete(&mut self) -> object_store::Result<PutResult> {
+        let writer = self.writer.take().ok_or_else(|| {
+            to_os_err(
+                "PqcObjectStore",
+                QobjError::InvalidInput("multipart upload already completed or aborted".into()),
+            )
+        })?;
+        let (_final_hdr, tail_bytes) = writer
+            .finish()
+            .map_err(|e| to_os_err("PqcObjectStore", e))?;
+        if !tail_bytes.is_empty() {
+            self.inner_upload
+                .put_part(PutPayload::from_bytes(Bytes::from(tail_bytes)))
+                .await?;
+        }
+        let res = self.inner_upload.complete().await?;
+        self.header_cache
+            .invalidate_path_prefix(self.location.as_ref());
+        Ok(res)
+    }
+
+    async fn abort(&mut self) -> object_store::Result<()> {
+        self.writer = None;
+        self.inner_upload.abort().await
+    }
+}
+
+#[async_trait]
+impl ObjectStore for PqcObjectStore {
+    async fn put_opts(
+        &self,
+        location: &Path,
+        payload: PutPayload,
+        opts: PutOptions,
+    ) -> object_store::Result<PutResult> {
+        let mut plaintext = Vec::with_capacity(payload.content_length());
+        for chunk in payload {
+            plaintext.extend_from_slice(&chunk);
+        }
+        let (_hdr, sealed) = self.seal_for_path(location, &plaintext)?;
+        let res = self
+            .inner
+            .put_opts(location, PutPayload::from_bytes(Bytes::from(sealed)), opts)
+            .await?;
+        self.header_cache.invalidate_path_prefix(location.as_ref());
+        Ok(res)
+    }
+
+    async fn put_multipart_opts(
+        &self,
+        location: &Path,
+        opts: PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn MultipartUpload>> {
+        let writer = if let Some(ref ek) = *self.epoch_kek.read() {
+            QobjStreamWriter::new_with_epoch(ek, location.as_ref(), &self.config.qobj)
+                .map_err(|e| to_os_err("PqcObjectStore", e))?
+        } else {
+            let guard = self.kem_keypair.read();
+            let kp = guard
+                .as_ref()
+                .ok_or_else(|| to_os_err("PqcObjectStore", SlateStoreError::VaultLocked))?;
+            let pk = kp.public_key();
+            QobjStreamWriter::new_with_pk(&pk, location.as_ref(), &self.config.qobj)
+                .map_err(|e| to_os_err("PqcObjectStore", e))?
+        };
+        let inner_upload = self.inner.put_multipart_opts(location, opts).await?;
+        Ok(Box::new(QobjMultipartUpload {
+            inner_upload,
+            writer: Some(writer),
+            header_cache: Arc::clone(&self.header_cache),
+            location: location.clone(),
+        }))
+    }
+
+    async fn get_opts(
+        &self,
+        location: &Path,
+        options: GetOptions,
+    ) -> object_store::Result<GetResult> {
+        // ── 1-RTT Coalesced Fast-Path for Full Object Reads (no range, no head-only) ──
+        if options.range.is_none() && !options.head {
+            let inner_res = self.inner.get_opts(location, options).await?;
+            let phys_meta = inner_res.meta.clone();
+            let full_raw = inner_res.bytes().await?;
+
+            let mut header = QobjHeader::parse_unverified(&full_raw)
+                .map_err(|e| to_os_err("PqcObjectStore", e))?;
+            let cache_key = Self::make_cache_key(location, &phys_meta);
+            let fdek = if let Some(cached) = self.header_cache.get(&cache_key) {
+                cached.fdek
+            } else {
+                self.unlock_header(&header, location)?
+            };
+
+            let pt = open_bytes_with_fdek(&mut header, &fdek, &full_raw)
+                .map_err(|e| to_os_err("PqcObjectStore", e))?;
+            let len = pt.len() as u64;
+
+            self.header_cache.put(
+                cache_key,
+                CachedQobjHeader {
+                    header: header.clone(),
+                    fdek,
+                },
+            );
+
+            let mut logical_meta = phys_meta;
+            logical_meta.size = len;
+            let out = Bytes::from(pt.to_vec());
+            return Ok(GetResult {
+                payload: GetResultPayload::Stream(Box::pin(futures::stream::once(async move {
+                    Ok(out)
+                }))),
+                meta: logical_meta,
+                range: 0..len,
+                attributes: Attributes::default(),
+                extensions: Default::default(),
+            });
+        }
+
+        // ── Head-only or Byte-Range Read Path ──
+        let (cached, logical_meta) = self
+            .load_and_unlock_header(location, options.if_match.as_deref())
+            .await?;
+
+        if options.head {
+            return Ok(GetResult {
+                payload: GetResultPayload::Stream(Box::pin(futures::stream::empty())),
+                meta: logical_meta,
+                range: 0..0,
+                attributes: Attributes::default(),
+                extensions: Default::default(),
+            });
+        }
+
+        let req_range = options.range.expect("range must be Some here");
+        let logical_range = Self::resolve_logical_range(&req_range, cached.header.plaintext_len)?;
+
+        if !cached.header.is_lz4_compressed() {
+            if logical_range.start == logical_range.end {
+                return Ok(GetResult {
+                    payload: GetResultPayload::Stream(Box::pin(futures::stream::once(async {
+                        Ok(Bytes::new())
+                    }))),
+                    meta: logical_meta,
+                    range: logical_range,
+                    attributes: Attributes::default(),
+                    extensions: Default::default(),
+                });
+            }
+
+            let (phys_range, first_blk, last_blk) = cached
+                .header
+                .physical_range_for_logical(logical_range.clone())
+                .map_err(|e| to_os_err("PqcObjectStore", e))?;
+
+            let phys_bytes = self.inner.get_range(location, phys_range).await?;
+            let pt = decrypt_physical_blocks_for_range(
+                &cached.header,
+                &cached.fdek,
+                logical_range.clone(),
+                first_blk,
+                last_blk,
+                &phys_bytes,
+            )
+            .map_err(|e| to_os_err("PqcObjectStore", e))?;
+
+            let out = Bytes::from(pt.to_vec());
+            return Ok(GetResult {
+                payload: GetResultPayload::Stream(Box::pin(futures::stream::once(async move {
+                    Ok(out)
+                }))),
+                meta: logical_meta,
+                range: logical_range,
+                attributes: Attributes::default(),
+                extensions: Default::default(),
+            });
+        }
+
+        // Compressed object range fallback
+        let full_raw = self.inner.get(location).await?.bytes().await?;
+        let mut hdr = cached.header.clone();
+        let pt = open_bytes_with_fdek(&mut hdr, &cached.fdek, &full_raw)
+            .map_err(|e| to_os_err("PqcObjectStore", e))?;
+        let slice =
+            Bytes::copy_from_slice(&pt[logical_range.start as usize..logical_range.end as usize]);
+        Ok(GetResult {
+            payload: GetResultPayload::Stream(Box::pin(futures::stream::once(async move {
+                Ok(slice)
+            }))),
+            meta: logical_meta,
+            range: logical_range,
+            attributes: Attributes::default(),
+            extensions: Default::default(),
+        })
+    }
+
+    async fn get_ranges(
+        &self,
+        location: &Path,
+        ranges: &[Range<u64>],
+    ) -> object_store::Result<Vec<Bytes>> {
+        if ranges.is_empty() {
+            return Ok(Vec::new());
+        }
+        let (cached, _meta) = self.load_and_unlock_header(location, None).await?;
+
+        if cached.header.is_lz4_compressed() {
+            let full_raw = self.inner.get(location).await?.bytes().await?;
+            let mut hdr = cached.header.clone();
+            let pt = open_bytes_with_fdek(&mut hdr, &cached.fdek, &full_raw)
+                .map_err(|e| to_os_err("PqcObjectStore", e))?;
+            let mut out = Vec::with_capacity(ranges.len());
+            for r in ranges {
+                if r.start > r.end || r.end > cached.header.plaintext_len {
+                    return Err(to_os_err(
+                        "PqcObjectStore",
+                        QobjError::RangeOutOfBounds {
+                            start: r.start,
+                            end: r.end,
+                            len: cached.header.plaintext_len,
+                        },
+                    ));
+                }
+                out.push(Bytes::copy_from_slice(&pt[r.start as usize..r.end as usize]));
+            }
+            return Ok(out);
+        }
+
+        let mut phys_ranges = Vec::with_capacity(ranges.len());
+        let mut block_spans = Vec::with_capacity(ranges.len());
+        for r in ranges {
+            let (pr, first_blk, last_blk) = cached
+                .header
+                .physical_range_for_logical(r.clone())
+                .map_err(|e| to_os_err("PqcObjectStore", e))?;
+            phys_ranges.push(pr);
+            block_spans.push((r.clone(), first_blk, last_blk));
+        }
+
+        let phys_chunks = self.inner.get_ranges(location, &phys_ranges).await?;
+        let mut out = Vec::with_capacity(ranges.len());
+        for ((logical_range, first_blk, last_blk), phys_bytes) in
+            block_spans.into_iter().zip(phys_chunks.into_iter())
+        {
+            let pt = decrypt_physical_blocks_for_range(
+                &cached.header,
+                &cached.fdek,
+                logical_range,
+                first_blk,
+                last_blk,
+                &phys_bytes,
+            )
+            .map_err(|e| to_os_err("PqcObjectStore", e))?;
+            out.push(Bytes::from(pt.to_vec()));
+        }
+        Ok(out)
+    }
+
+    fn delete_stream(
+        &self,
+        locations: BoxStream<'static, object_store::Result<Path>>,
+    ) -> BoxStream<'static, object_store::Result<Path>> {
+        let header_cache = Arc::clone(&self.header_cache);
+        let mapped = locations.map(move |res| {
+            if let Ok(ref p) = res {
+                header_cache.invalidate_path_prefix(p.as_ref());
+            }
+            res
+        });
+        self.inner.delete_stream(Box::pin(mapped))
+    }
+
+    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+        self.inner.list(prefix)
+    }
+
+    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> object_store::Result<ListResult> {
+        self.inner.list_with_delimiter(prefix).await
+    }
+
+    async fn copy_opts(
+        &self,
+        from: &Path,
+        to: &Path,
+        options: CopyOptions,
+    ) -> object_store::Result<()> {
+        let data = self.get(from).await?.bytes().await?;
+        let mode = match options.mode {
+            CopyMode::Overwrite => PutMode::Overwrite,
+            CopyMode::Create => PutMode::Create,
+        };
+        let put_opts = PutOptions {
+            mode,
+            ..Default::default()
+        };
+        self.put_opts(to, PutPayload::from_bytes(data), put_opts)
+            .await?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use object_store::memory::InMemory;
+    use pqc_kem::fips203::MlKem1024Keypair;
+    use rand::rngs::OsRng;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn streaming_multipart_1rtt_read_and_epoch_kek() {
+        let kp = MlKem1024Keypair::generate(&mut OsRng).unwrap();
+        let pk = kp.public_key();
+        let epoch_id = [0xEE; 32];
+        let epoch = EpochKek::encapsulate(&pk, epoch_id).unwrap();
+
+        let inner: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let cfg = AytchosStoreConfig::for_profile(StoreProfile::StreamingHighThroughput, epoch_id);
+        let store = PqcObjectStore::new(inner, kp, cfg)
+            .unwrap()
+            .with_epoch_kek(epoch);
+
+        // 1. Streaming multipart upload (O(BlockSize) RAM — zero full-object buffering!)
+        let loc = Path::from("kafka/orders/000001.log");
+        let mut mp = store
+            .put_multipart_opts(&loc, PutMultipartOptions::default())
+            .await
+            .unwrap();
+        let payload: Vec<u8> = (0..(500 * 1024 + 333)).map(|i| (i % 251) as u8).collect();
+        for part in payload.chunks(100_000) {
+            mp.put_part(PutPayload::from_bytes(Bytes::copy_from_slice(part)))
+                .await
+                .unwrap();
+        }
+        mp.complete().await.unwrap();
+
+        // 2. 1-RTT full object read
+        let got = store.get(&loc).await.unwrap().bytes().await.unwrap();
+        assert_eq!(got.as_ref(), payload.as_slice());
+
+        // 3. O(1) random-access range read on the streamed object
+        let slice = store.get_range(&loc, 150_000..300_000).await.unwrap();
+        assert_eq!(slice.as_ref(), &payload[150_000..300_000]);
+
+        // 4. Conditional PutMode::Create fencing
+        let manifest = Path::from("iceberg/metadata/v1.metadata.json");
+        let create_opts = PutOptions {
+            mode: PutMode::Create,
+            ..Default::default()
+        };
+        store
+            .put_opts(&manifest, PutPayload::from_static(b"{}"), create_opts.clone())
+            .await
+            .unwrap();
+        assert!(store
+            .put_opts(&manifest, PutPayload::from_static(b"{}"), create_opts)
+            .await
+            .is_err());
+    }
+
+    #[cfg(feature = "s3-gateway")]
+    #[tokio::test]
+    async fn s3_gateway_put_range_get_head_list_delete() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let kp = MlKem1024Keypair::generate(&mut OsRng).unwrap();
+        let pk = kp.public_key();
+        let epoch_id = [0x55; 32];
+        let epoch = EpochKek::encapsulate(&pk, epoch_id).unwrap();
+        let inner: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let cfg = AytchosStoreConfig::for_profile(StoreProfile::StreamingHighThroughput, epoch_id);
+        let store = Arc::new(
+            PqcObjectStore::new(inner, kp, cfg)
+                .unwrap()
+                .with_epoch_kek(epoch),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let router = s3_router(Arc::clone(&store));
+        let server = tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+
+        async fn send_http(addr: std::net::SocketAddr, req: &str) -> String {
+            let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+            s.write_all(req.as_bytes()).await.unwrap();
+            s.flush().await.unwrap();
+            let mut resp = String::new();
+            s.read_to_string(&mut resp).await.unwrap();
+            resp
+        }
+
+        // PUT with If-None-Match: *
+        let body = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+        let put_req = format!(
+            "PUT /lake/events/001.bin HTTP/1.1\r\nHost: localhost\r\nIf-None-Match: *\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let r1 = send_http(addr, &put_req).await;
+        assert!(r1.starts_with("HTTP/1.1 200 OK"), "PUT failed: {r1}");
+
+        // Second conditional PUT must fail with 412 Precondition Failed
+        let r2 = send_http(addr, &put_req).await;
+        assert!(r2.starts_with("HTTP/1.1 412"), "Expected 412: {r2}");
+
+        // Partial Range GET (bytes=10-19 -> "ABCDEFGHIJ")
+        let get_req = "GET /lake/events/001.bin HTTP/1.1\r\nHost: localhost\r\nRange: bytes=10-19\r\nConnection: close\r\n\r\n";
+        let r3 = send_http(addr, get_req).await;
+        assert!(r3.starts_with("HTTP/1.1 206"), "Expected 206: {r3}");
+        assert!(r3.ends_with("ABCDEFGHIJ"), "Range body mismatch: {r3}");
+
+        // ListObjectsV2
+        let list_req = "GET /lake?list-type=2&prefix=events/ HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+        let r4 = send_http(addr, list_req).await;
+        assert!(r4.starts_with("HTTP/1.1 200 OK"), "LIST failed: {r4}");
+        assert!(r4.contains("<Key>events/001.bin</Key>"), "Missing key in XML: {r4}");
+
+        server.abort();
+    }
+}

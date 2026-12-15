@@ -1,0 +1,59 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/pqc-qobj",
+    "crates/pqc-object-store",
+]
+
+[workspace.package]
+version = "0.2.0"
+edition = "2024"
+rust-version = "1.87"
+license = "Apache-2.0"
+authors = ["0x307 Security Engineering"]
+homepage = "https://hx4.io/crates"
+repository = "https://github.com/0x307/pqc-qobj"
+
+[workspace.dependencies]
+# ── Hx4 Open-Source Pure Post-Quantum Primitives (ZERO classical asymmetric crypto) ──
+pqc-kem = { version = "0.4.0", default-features = false, features = ["std", "ml-kem"] }
+pqc-sig = { version = "0.6.0", default-features = false, features = ["std", "ml-dsa", "slh-dsa"] }
+pqc-certs = { version = "0.2.0", default-features = false, features = ["std", "ml-dsa", "slh-dsa", "ml-kem"] }
+pqc-privacy = { version = "0.1.7", default-features = false, features = ["std"] }
+
+# ── Internal Workspace Crates ────────────────────────────────────────────────────────
+pqc-qobj = { version = "0.2.0", path = "crates/pqc-qobj" }
+pqc-object-store = { version = "0.2.0", path = "crates/pqc-object-store" }
+
+# ── Symmetric AEAD, Parallelism, Compression, Object Store & S3 Gateway ──────────────
+aes-gcm = "0.10"
+async-trait = "0.1"
+axum = "0.8"
+bytes = "1"
+chacha20poly1305 = "0.10"
+futures = "0.3"
+hex = "0.4"
+http = "1"
+lru = "0.12"
+lz4_flex = { version = "0.11", default-features = false, features = ["safe-encode", "safe-decode"] }
+object_store = { version = "0.14", default-features = false, features = ["fs"] }
+parking_lot = "0.12"
+rand = { version = "0.8", features = ["std_rng", "getrandom"] }
+rayon = "1.10"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha3 = "0.10"
+subtle = "2.6"
+tempfile = "3"
+thiserror = "2"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "fs", "io-util", "net", "sync", "time"] }
+zeroize = { version = "1", features = ["derive"] }
+
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+overflow-checks = true
