@@ -1,0 +1,40 @@
+[package]
+name = "pqc-object-store"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+readme = "../../README.md"
+authors.workspace = true
+homepage.workspace = true
+repository.workspace = true
+documentation = "https://docs.rs/pqc-object-store"
+keywords = ["post-quantum", "object-store", "s3", "streaming", "ml-kem"]
+categories = ["cryptography", "network-programming", "filesystem"]
+description = "Pure Post-Quantum object_store::ObjectStore decorator & S3-equivalent HTTP/2 gateway over QOBJ v1/v2 (streaming multipart, 1-RTT cold reads, Epoch-KEK, and HW AES-256-GCM / XChaCha20-Poly1305)."
+
+[features]
+default = ["s3-gateway"]
+s3-gateway = ["dep:axum", "dep:http"]
+
+[dependencies]
+async-trait.workspace = true
+axum = { workspace = true, optional = true }
+bytes.workspace = true
+chacha20poly1305.workspace = true
+futures.workspace = true
+http = { workspace = true, optional = true }
+lru.workspace = true
+object_store.workspace = true
+parking_lot.workspace = true
+pqc-certs.workspace = true
+pqc-kem.workspace = true
+pqc-qobj.workspace = true
+rand.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
