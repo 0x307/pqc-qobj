@@ -132,6 +132,11 @@ impl QobjTrailer {
         plaintext_sha3_256.copy_from_slice(&bytes[20..52]);
         let mut trailer_mac = [0u8; 32];
         trailer_mac.copy_from_slice(&bytes[QOBJ_TRAILER_BYTES - 32..QOBJ_TRAILER_BYTES]);
+        if bytes[52..QOBJ_TRAILER_BYTES - 32].iter().any(|&b| b != 0) {
+            return Err(QobjError::InvalidFormat(
+                "non-canonical QOBJ streaming trailer: reserved bytes are not zero".into(),
+            ));
+        }
 
         let trailer = Self {
             plaintext_len,
@@ -385,7 +390,7 @@ impl QobjHeader {
         let mut header_mac = [0u8; 32];
         header_mac.copy_from_slice(&bytes[needed - 32..needed]);
 
-        Ok(Self {
+        let header = Self {
             version,
             flags,
             block_size,
@@ -398,7 +403,15 @@ impl QobjHeader {
             key_epoch_id,
             ml_kem_1024_ct,
             header_mac,
-        })
+        };
+        // The MAC is computed over the re-encoded prefix, so any wire byte the encoder does not
+        // reproduce (reserved areas, streaming length fields) would otherwise go unauthenticated.
+        if header.encode_prefix_vec().as_slice() != &bytes[..needed - 32] {
+            return Err(QobjError::InvalidFormat(
+                "non-canonical QOBJ header: reserved or unused bytes are not zero".into(),
+            ));
+        }
+        Ok(header)
     }
 
     /// Decapsulate the per-object FDEK via `ML-KEM-1024` and verify `path_commit` + `KMAC256` MAC.

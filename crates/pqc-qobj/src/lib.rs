@@ -298,6 +298,69 @@ mod tests {
         assert_eq!(slice.as_slice(), &total_plain[100_000..250_000]);
     }
 
+    /// Every header and trailer byte must be covered by the MAC. Bytes the encoder writes as
+    /// zero (reserved areas, and the length fields of a streaming header) are refused when set.
+    #[test]
+    fn non_canonical_header_and_trailer_bytes_are_refused() {
+        let kp = MlKem1024Keypair::generate(&mut OsRng).unwrap();
+        let pk = kp.public_key();
+
+        // Full 2048-byte header: reserved bytes [1724..2016].
+        let plaintext: Vec<u8> = (0..20_000).map(|i| (i % 251) as u8).collect();
+        let (_, sealed) =
+            seal_bytes(&pk, "a/full.bin", &plaintext, &QobjConfig::data_lake([1; 32])).unwrap();
+        assert!(open_bytes(&kp, "a/full.bin", &sealed).is_ok());
+        for pos in [1724usize, 1900, 2015] {
+            let mut bad = sealed.clone();
+            bad[pos] ^= 0x01;
+            assert!(
+                open_bytes(&kp, "a/full.bin", &bad).is_err(),
+                "full header byte {pos} changed but the object still opened"
+            );
+        }
+
+        // Compact 192-byte header: reserved bytes [156..160].
+        let epoch_id = [2; 32];
+        let epoch = EpochKek::encapsulate(&pk, epoch_id).unwrap();
+        let (_, compact) = seal_bytes_with_epoch(
+            &epoch,
+            "a/compact.bin",
+            &plaintext,
+            &QobjConfig::streaming_high_throughput(epoch_id),
+        )
+        .unwrap();
+        assert!(open_bytes_with_epoch(&epoch, "a/compact.bin", &compact).is_ok());
+        for pos in [156usize, 159] {
+            let mut bad = compact.clone();
+            bad[pos] ^= 0x01;
+            assert!(
+                open_bytes_with_epoch(&epoch, "a/compact.bin", &bad).is_err(),
+                "compact header byte {pos} changed but the object still opened"
+            );
+        }
+
+        // Streaming object: header length fields [12..68] and trailer reserved bytes [52..64].
+        let mut writer = QobjStreamWriter::new_with_epoch(
+            &epoch,
+            "a/stream.bin",
+            &QobjConfig::streaming_high_throughput(epoch_id),
+        )
+        .unwrap();
+        let mut wire = writer.write_chunk(&plaintext).unwrap();
+        let (_, tail) = writer.finish().unwrap();
+        wire.extend_from_slice(&tail);
+        assert!(open_bytes_with_epoch(&epoch, "a/stream.bin", &wire).is_ok());
+        let trailer_start = wire.len() - QOBJ_TRAILER_BYTES;
+        for pos in [12usize, 40, 67, trailer_start + 52, trailer_start + 63] {
+            let mut bad = wire.clone();
+            bad[pos] ^= 0x01;
+            assert!(
+                open_bytes_with_epoch(&epoch, "a/stream.bin", &bad).is_err(),
+                "streaming byte {pos} changed but the object still opened"
+            );
+        }
+    }
+
     #[test]
     fn lz4_and_seekable_stream_and_rs_self_heal() {
         let kp = MlKem1024Keypair::generate(&mut OsRng).unwrap();
