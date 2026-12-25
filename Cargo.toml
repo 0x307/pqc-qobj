@@ -6,7 +6,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.2.4"
+version = "0.2.5"
 edition = "2024"
 rust-version = "1.87"
 license = "Apache-2.0"
@@ -22,8 +22,8 @@ pqc-certs = { version = "0.3.0", default-features = false, features = ["std", "m
 pqc-privacy = { version = "0.1.7", default-features = false, features = ["std"] }
 
 # ── Internal Workspace Crates ────────────────────────────────────────────────────────
-pqc-qobj = { version = "0.2.4", path = "crates/pqc-qobj" }
-pqc-object-store = { version = "0.2.4", path = "crates/pqc-object-store" }
+pqc-qobj = { version = "0.2.5", path = "crates/pqc-qobj" }
+pqc-object-store = { version = "0.2.5", path = "crates/pqc-object-store" }
 
 # ── Symmetric AEAD, Parallelism, Compression, Object Store & S3 Gateway ──────────────
 aes-gcm = "0.10"
