@@ -64,7 +64,10 @@ impl EpochKek {
         let (ct, ss) = MlKem1024Keypair::encapsulate(&mut OsRng, recipient_pk)
             .map_err(|e| QobjError::Crypto(format!("ML-KEM-1024 epoch encapsulate: {e}")))?;
         let ct_arr: [u8; ML_KEM_1024_CT_BYTES] = ct.bytes.as_slice().try_into().map_err(|_| {
-            QobjError::Crypto(format!("unexpected ML-KEM-1024 ciphertext length {}", ct.bytes.len()))
+            QobjError::Crypto(format!(
+                "unexpected ML-KEM-1024 ciphertext length {}",
+                ct.bytes.len()
+            ))
         })?;
         let mut transcript = Transcript::new(b"PQC_QOBJ_EPOCH_KEK_V2");
         transcript.append_bytes(b"key_epoch_id", &key_epoch_id);
@@ -111,6 +114,20 @@ impl EpochKek {
             kek: *kek,
             ml_kem_1024_ct,
         })
+    }
+
+    /// Rebuild an [`EpochKek`] from a folder KEK that was wrapped to one or more recipients.
+    ///
+    /// [`Self::encapsulate`] derives the KEK from a single recipient ML-KEM transcript, so that
+    /// epoch cannot be shared by re-encapsulating it. Folder tools generate a random KEK, wrap
+    /// those 32 bytes to each recipient, and reconstruct the epoch with this constructor.
+    /// Compact `QOBJ v2` headers do not store the epoch ciphertext, so a zero ciphertext is kept.
+    pub fn from_raw_kek(key_epoch_id: [u8; 32], kek: [u8; 32]) -> Self {
+        Self {
+            key_epoch_id,
+            kek,
+            ml_kem_1024_ct: [0u8; ML_KEM_1024_CT_BYTES],
+        }
     }
 
     /// Derive a fresh per-object 32-byte FDEK in < 1 µs via NIST SP 800-185 `KMAC256`.
@@ -318,14 +335,26 @@ pub fn seal_block_with_cipher(
         CipherSuite::XChaCha20Poly1305 => {
             let cipher = XChaCha20Poly1305::new(key.into());
             cipher
-                .encrypt(nonce.into(), Payload { msg: plaintext, aad })
+                .encrypt(
+                    nonce.into(),
+                    Payload {
+                        msg: plaintext,
+                        aad,
+                    },
+                )
                 .map_err(|_| QobjError::Crypto("XChaCha20-Poly1305 block encrypt failed".into()))
         }
         CipherSuite::Aes256Gcm => {
             let cipher = Aes256Gcm::new(key.into());
             let aes_nonce = AesNonce::from_slice(&nonce[..12]);
             cipher
-                .encrypt(aes_nonce, Payload { msg: plaintext, aad })
+                .encrypt(
+                    aes_nonce,
+                    Payload {
+                        msg: plaintext,
+                        aad,
+                    },
+                )
                 .map_err(|_| QobjError::Crypto("AES-256-GCM block encrypt failed".into()))
         }
     }
@@ -356,7 +385,13 @@ pub fn open_block_with_cipher(
             let cipher = Aes256Gcm::new(key.into());
             let aes_nonce = AesNonce::from_slice(&nonce[..12]);
             let pt = cipher
-                .decrypt(aes_nonce, Payload { msg: ciphertext, aad })
+                .decrypt(
+                    aes_nonce,
+                    Payload {
+                        msg: ciphertext,
+                        aad,
+                    },
+                )
                 .map_err(|_| {
                     QobjError::TamperDetected(
                         "AES-256-GCM block authentication failed (tampered or wrong key/path)"

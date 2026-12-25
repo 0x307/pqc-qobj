@@ -45,12 +45,18 @@ pub fn s3_router(store: Arc<PqcObjectStore>) -> Router {
 }
 
 fn object_path(bucket: &str, key: &str) -> ObjPath {
-    ObjPath::from(format!("{}/{}", bucket.trim_matches('/'), key.trim_start_matches('/')))
+    ObjPath::from(format!(
+        "{}/{}",
+        bucket.trim_matches('/'),
+        key.trim_start_matches('/')
+    ))
 }
 
 fn map_os_err(err: object_store::Error) -> Response {
     match err {
-        object_store::Error::NotFound { .. } => (StatusCode::NOT_FOUND, "NoSuchKey").into_response(),
+        object_store::Error::NotFound { .. } => {
+            (StatusCode::NOT_FOUND, "NoSuchKey").into_response()
+        }
         object_store::Error::AlreadyExists { .. } | object_store::Error::Precondition { .. } => {
             (StatusCode::PRECONDITION_FAILED, "PreconditionFailed").into_response()
         }
@@ -94,7 +100,11 @@ async fn put_object(
         mode,
         ..Default::default()
     };
-    match state.store.put_opts(&loc, PutPayload::from_bytes(body), opts).await {
+    match state
+        .store
+        .put_opts(&loc, PutPayload::from_bytes(body), opts)
+        .await
+    {
         Ok(res) => {
             let mut resp = StatusCode::OK.into_response();
             if let Some(etag) = res.e_tag

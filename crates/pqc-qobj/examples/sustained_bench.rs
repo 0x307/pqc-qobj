@@ -14,7 +14,7 @@
 
 use std::collections::HashMap;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -125,11 +125,16 @@ fn collect_system_specs() -> SystemSpecs {
     let (os, cpu, cores, ram, nvme_model) = {
         let os = run_cmd("uname", &["-srm"])
             .unwrap_or_else(|| format!("{} {}", std::env::consts::OS, std::env::consts::ARCH));
-        let cpu = run_cmd("sh", &["-c", "grep -m1 'model name' /proc/cpuinfo | cut -d: -f2"])
-            .unwrap_or_else(|| std::env::consts::ARCH.into());
+        let cpu = run_cmd(
+            "sh",
+            &["-c", "grep -m1 'model name' /proc/cpuinfo | cut -d: -f2"],
+        )
+        .unwrap_or_else(|| std::env::consts::ARCH.into());
         let cores = format!(
             "{} logical",
-            std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1)
+            std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1)
         );
         let ram = run_cmd("sh", &["-c", "free -h | awk '/Mem:/ {print $2}'"])
             .unwrap_or_else(|| "unknown".into());
@@ -173,7 +178,7 @@ fn bench_sustained(
     BenchResult { mib_s, iters, secs }
 }
 
-fn run_gpu_benchmark(workspace_root: &PathBuf, secs: u64) -> Option<HashMap<String, String>> {
+fn run_gpu_benchmark(workspace_root: &Path, secs: u64) -> Option<HashMap<String, String>> {
     let cu_path = workspace_root.join("benchmarks").join("gpu_qobj_bench.cu");
     if !cu_path.exists() {
         return None;

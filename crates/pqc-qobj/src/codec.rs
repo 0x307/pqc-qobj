@@ -681,7 +681,13 @@ fn prepare_payload_and_flags<'a>(
         Sha3_256::digest(plaintext).into()
     };
 
-    Ok((stored_payload, plaintext_sha3_256, version, flags, padded_len))
+    Ok((
+        stored_payload,
+        plaintext_sha3_256,
+        version,
+        flags,
+        padded_len,
+    ))
 }
 
 /// Seal a byte slice into a complete `QOBJ v1 / v2` container (parallelized via `rayon` for `>= 4` blocks).
@@ -696,8 +702,12 @@ pub fn seal_bytes(
 
     let path_commit = path_commitment(object_path);
     let nonce_seed = random_bytes::<24>();
-    let (ml_kem_1024_ct, fdek) =
-        encapsulate_object_fdek(recipient_pk, &config.key_epoch_id, &path_commit, &nonce_seed)?;
+    let (ml_kem_1024_ct, fdek) = encapsulate_object_fdek(
+        recipient_pk,
+        &config.key_epoch_id,
+        &path_commit,
+        &nonce_seed,
+    )?;
 
     let mut header = QobjHeader {
         version,
@@ -784,8 +794,12 @@ impl QobjStreamWriter {
         }
         let path_commit = path_commitment(object_path);
         let nonce_seed = random_bytes::<24>();
-        let (ml_kem_1024_ct, fdek) =
-            encapsulate_object_fdek(recipient_pk, &config.key_epoch_id, &path_commit, &nonce_seed)?;
+        let (ml_kem_1024_ct, fdek) = encapsulate_object_fdek(
+            recipient_pk,
+            &config.key_epoch_id,
+            &path_commit,
+            &nonce_seed,
+        )?;
 
         let mut header = QobjHeader {
             version: QOBJ_VERSION_V2,
@@ -1017,8 +1031,12 @@ pub fn seal_stream_seekable<R: Read, W: Write + std::io::Seek>(
 
     let path_commit = path_commitment(object_path);
     let nonce_seed = random_bytes::<24>();
-    let (ml_kem_1024_ct, fdek) =
-        encapsulate_object_fdek(recipient_pk, &config.key_epoch_id, &path_commit, &nonce_seed)?;
+    let (ml_kem_1024_ct, fdek) = encapsulate_object_fdek(
+        recipient_pk,
+        &config.key_epoch_id,
+        &path_commit,
+        &nonce_seed,
+    )?;
 
     let start_pos = writer.stream_position()?;
     writer.write_all(&[0u8; QOBJ_HEADER_BYTES])?;
@@ -1035,7 +1053,9 @@ pub fn seal_stream_seekable<R: Read, W: Write + std::io::Seek>(
     let mut remaining_pt = plaintext_len;
 
     for blk_idx in 0..total_blocks {
-        let blk_logical_len = padded_len.saturating_sub(blk_idx * bs as u64).min(bs as u64) as usize;
+        let blk_logical_len = padded_len
+            .saturating_sub(blk_idx * bs as u64)
+            .min(bs as u64) as usize;
         let is_pad_block = remaining_pt == 0;
 
         buf[..blk_logical_len].fill(0);
@@ -1130,29 +1150,44 @@ pub fn decrypt_physical_blocks_for_range(
         cursor += blk_phys_len;
     }
 
-    let decrypt_one = |(blk_idx, blk_logical_len, start, end): (u64, usize, usize, usize)| -> Result<Vec<u8>> {
-        let is_pad_block = !streaming && blk_idx * bs >= header.stored_len;
-        let (blk_key, blk_nonce) = derive_block_key_and_nonce(fdek, &header.nonce_seed, blk_idx);
-        let aad = build_block_aad(
-            &header.path_commit,
-            &header.key_epoch_id,
-            blk_idx,
-            aad_stored,
-            aad_plain,
-            header.flags,
-            is_pad_block,
-        );
-        let pt = open_block_with_cipher(cipher_suite, &blk_key, &blk_nonce, &aad, &physical_slice[start..end])?;
-        let blk_global_start = blk_idx * bs;
-        let slice_start = logical_range.start.saturating_sub(blk_global_start) as usize;
-        let slice_end = (logical_range.end - blk_global_start).min(blk_logical_len as u64) as usize;
-        Ok(pt[slice_start..slice_end].to_vec())
-    };
+    let decrypt_one =
+        |(blk_idx, blk_logical_len, start, end): (u64, usize, usize, usize)| -> Result<Vec<u8>> {
+            let is_pad_block = !streaming && blk_idx * bs >= header.stored_len;
+            let (blk_key, blk_nonce) =
+                derive_block_key_and_nonce(fdek, &header.nonce_seed, blk_idx);
+            let aad = build_block_aad(
+                &header.path_commit,
+                &header.key_epoch_id,
+                blk_idx,
+                aad_stored,
+                aad_plain,
+                header.flags,
+                is_pad_block,
+            );
+            let pt = open_block_with_cipher(
+                cipher_suite,
+                &blk_key,
+                &blk_nonce,
+                &aad,
+                &physical_slice[start..end],
+            )?;
+            let blk_global_start = blk_idx * bs;
+            let slice_start = logical_range.start.saturating_sub(blk_global_start) as usize;
+            let slice_end =
+                (logical_range.end - blk_global_start).min(blk_logical_len as u64) as usize;
+            Ok(pt[slice_start..slice_end].to_vec())
+        };
 
     let pieces: Vec<Vec<u8>> = if spans.len() as u64 >= PARALLEL_BLOCK_THRESHOLD {
-        spans.into_par_iter().map(decrypt_one).collect::<Result<Vec<_>>>()?
+        spans
+            .into_par_iter()
+            .map(decrypt_one)
+            .collect::<Result<Vec<_>>>()?
     } else {
-        spans.into_iter().map(decrypt_one).collect::<Result<Vec<_>>>()?
+        spans
+            .into_iter()
+            .map(decrypt_one)
+            .collect::<Result<Vec<_>>>()?
     };
 
     let out_len = (logical_range.end - logical_range.start) as usize;
@@ -1242,13 +1277,25 @@ pub fn open_bytes_with_fdek(
             header.flags,
             is_pad_block,
         );
-        open_block_with_cipher(cipher_suite, &blk_key, &blk_nonce, &aad, &qobj_bytes[start..end])
+        open_block_with_cipher(
+            cipher_suite,
+            &blk_key,
+            &blk_nonce,
+            &aad,
+            &qobj_bytes[start..end],
+        )
     };
 
     let decrypted_blocks: Vec<Zeroizing<Vec<u8>>> = if total_blocks >= PARALLEL_BLOCK_THRESHOLD {
-        spans.into_par_iter().map(decrypt_one).collect::<Result<Vec<_>>>()?
+        spans
+            .into_par_iter()
+            .map(decrypt_one)
+            .collect::<Result<Vec<_>>>()?
     } else {
-        spans.into_iter().map(decrypt_one).collect::<Result<Vec<_>>>()?
+        spans
+            .into_iter()
+            .map(decrypt_one)
+            .collect::<Result<Vec<_>>>()?
     };
 
     let mut stored = Zeroizing::new(Vec::with_capacity(header.stored_len as usize));

@@ -11,7 +11,7 @@ use pqc_qobj::crypto::{open_block, random_bytes, seal_block};
 use rand::RngCore;
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::{Result, PqcStoreError};
+use crate::{PqcStoreError, Result};
 
 /// Cached unlocked `QOBJ` header paired with its `Zeroizing` 32-byte per-object FDEK.
 #[derive(Clone)]
@@ -90,7 +90,12 @@ impl EncryptedBlockCache {
         let mut kdf_in = Vec::with_capacity(16 + cache_key.len());
         kdf_in.extend_from_slice(&self.epoch_salt);
         kdf_in.extend_from_slice(cache_key);
-        kmac256(root.as_slice(), &kdf_in, b"PQC_OBJECT_STORE_ENC_CACHE_V1", &mut *subkey);
+        kmac256(
+            root.as_slice(),
+            &kdf_in,
+            b"PQC_OBJECT_STORE_ENC_CACHE_V1",
+            &mut *subkey,
+        );
 
         let ct = seal_block(&subkey, &nonce, cache_key, plaintext_block)?;
         let mut out = Vec::with_capacity(24 + ct.len());
@@ -117,7 +122,12 @@ impl EncryptedBlockCache {
         let mut kdf_in = Vec::with_capacity(16 + cache_key.len());
         kdf_in.extend_from_slice(&self.epoch_salt);
         kdf_in.extend_from_slice(cache_key);
-        kmac256(root.as_slice(), &kdf_in, b"PQC_OBJECT_STORE_ENC_CACHE_V1", &mut *subkey);
+        kmac256(
+            root.as_slice(),
+            &kdf_in,
+            b"PQC_OBJECT_STORE_ENC_CACHE_V1",
+            &mut *subkey,
+        );
 
         Ok(open_block(&subkey, &nonce, cache_key, &sealed_block[24..])?)
     }

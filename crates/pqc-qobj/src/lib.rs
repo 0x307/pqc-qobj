@@ -167,6 +167,21 @@ impl QobjConfig {
         }
     }
 
+    /// Preset for **Hx4FS file objects**: `AES-256-GCM`, uncompressed `64 KiB` blocks, coarse padding.
+    ///
+    /// Drive/Mail keeps LZ4 + XChaCha. Hx4FS file bytes stay uncompressed so range reads stay
+    /// block-local. Folder tools wrap a shared epoch KEK and seal with this profile.
+    pub fn hx4fs_file(key_epoch_id: [u8; 32]) -> Self {
+        Self {
+            block_size: DEFAULT_BLOCK_SIZE,
+            bucket_policy: BucketPolicy::CoarseTiers,
+            compression: CompressionMode::None,
+            cipher_suite: CipherSuite::Aes256Gcm,
+            key_epoch_id,
+            extra_flags: 0,
+        }
+    }
+
     pub fn validate(&self) -> Result<()> {
         if !(4096..=4 * 1024 * 1024).contains(&self.block_size) {
             return Err(QobjError::InvalidInput(format!(
@@ -253,6 +268,62 @@ mod tests {
     }
 
     #[test]
+    fn epoch_kek_from_raw_folder_key_roundtrip() {
+        let epoch_id = [0x42; 32];
+        let folder_kek = [0x24; 32];
+        let epoch = EpochKek::from_raw_kek(epoch_id, folder_kek);
+        let cfg = QobjConfig::hx4fs_file(epoch_id);
+        let plaintext = b"hx4fs folder object";
+        let (hdr, sealed) = seal_bytes_with_epoch(&epoch, "obj/demo", plaintext, &cfg).unwrap();
+        assert_eq!(hdr.cipher_suite(), CipherSuite::Aes256Gcm);
+        let opened_epoch = EpochKek::from_raw_kek(epoch_id, folder_kek);
+        let (_, opened) = open_bytes_with_epoch(&opened_epoch, "obj/demo", &sealed).unwrap();
+        assert_eq!(opened.as_slice(), plaintext);
+        let wrong = EpochKek::from_raw_kek(epoch_id, [0x25; 32]);
+        assert!(open_bytes_with_epoch(&wrong, "obj/demo", &sealed).is_err());
+    }
+
+    #[test]
+    fn hx4fs_file_range_read_and_drive_stays_lz4() {
+        let epoch_id = [0x51; 32];
+        let epoch = EpochKek::from_raw_kek(epoch_id, [0x52; 32]);
+        let cfg = QobjConfig::hx4fs_file(epoch_id);
+        assert_eq!(cfg.cipher_suite, CipherSuite::Aes256Gcm);
+        assert_eq!(cfg.compression, CompressionMode::None);
+
+        let plaintext: Vec<u8> = (0..70_000).map(|i| (i % 251) as u8).collect();
+        let (hdr, sealed) = seal_bytes_with_epoch(&epoch, "obj/big", &plaintext, &cfg).unwrap();
+        assert!(!hdr.is_lz4_compressed());
+        assert_eq!(hdr.cipher_suite(), CipherSuite::Aes256Gcm);
+        let (_, opened) = open_bytes_with_epoch(&epoch, "obj/big", &sealed).unwrap();
+        assert_eq!(opened.as_slice(), plaintext.as_slice());
+
+        let fdek = hdr.verify_and_unlock_with_epoch(&epoch, "obj/big").unwrap();
+        let range = 65_530u64..65_550u64;
+        let (phys, first, last) = hdr.physical_range_for_logical(range.clone()).unwrap();
+        let slice = decrypt_physical_blocks_for_range(
+            &hdr,
+            &fdek,
+            range.clone(),
+            first,
+            last,
+            &sealed[phys.start as usize..phys.end as usize],
+        )
+        .unwrap();
+        assert_eq!(slice.as_slice(), &plaintext[65_530..65_550]);
+
+        let drive = QobjConfig::drive_file(epoch_id);
+        assert_eq!(drive.compression, CompressionMode::Lz4);
+        assert_eq!(drive.cipher_suite, CipherSuite::XChaCha20Poly1305);
+        let kp = MlKem1024Keypair::generate(&mut OsRng).unwrap();
+        let compressible = br#"{"event":"drive"}"#.repeat(200);
+        let (drive_hdr, _) =
+            seal_bytes(&kp.public_key(), "/docs/drive.json", &compressible, &drive).unwrap();
+        assert!(drive_hdr.is_lz4_compressed());
+        assert!(drive_hdr.physical_range_for_logical(0..8).is_err());
+    }
+
+    #[test]
     fn streaming_multipart_writer_roundtrip_and_range_read() {
         let kp = MlKem1024Keypair::generate(&mut OsRng).unwrap();
         let pk = kp.public_key();
@@ -264,7 +335,9 @@ mod tests {
             QobjStreamWriter::new_with_epoch(&epoch_kek, "flink/chk-42/part-0.sst", &cfg).unwrap();
 
         // Feed irregular chunk sizes across 400 KiB without buffering full object
-        let total_plain: Vec<u8> = (0..(400 * 1024 + 777)).map(|i| ((i * 7) % 251) as u8).collect();
+        let total_plain: Vec<u8> = (0..(400 * 1024 + 777))
+            .map(|i| ((i * 7) % 251) as u8)
+            .collect();
         let mut wire = Vec::new();
         for chunk in total_plain.chunks(17_777) {
             wire.extend_from_slice(&writer.write_chunk(chunk).unwrap());
@@ -285,7 +358,9 @@ mod tests {
             .verify_and_unlock_with_epoch(&epoch_kek, "flink/chk-42/part-0.sst")
             .unwrap();
         let range = 100_000u64..250_000u64;
-        let (pr, fb, lb) = opened_hdr.physical_range_for_logical(range.clone()).unwrap();
+        let (pr, fb, lb) = opened_hdr
+            .physical_range_for_logical(range.clone())
+            .unwrap();
         let slice = decrypt_physical_blocks_for_range(
             &opened_hdr,
             &fdek,
@@ -307,8 +382,13 @@ mod tests {
 
         // Full 2048-byte header: reserved bytes [1724..2016].
         let plaintext: Vec<u8> = (0..20_000).map(|i| (i % 251) as u8).collect();
-        let (_, sealed) =
-            seal_bytes(&pk, "a/full.bin", &plaintext, &QobjConfig::data_lake([1; 32])).unwrap();
+        let (_, sealed) = seal_bytes(
+            &pk,
+            "a/full.bin",
+            &plaintext,
+            &QobjConfig::data_lake([1; 32]),
+        )
+        .unwrap();
         assert!(open_bytes(&kp, "a/full.bin", &sealed).is_ok());
         for pos in [1724usize, 1900, 2015] {
             let mut bad = sealed.clone();
@@ -383,8 +463,13 @@ mod tests {
         )
         .unwrap();
         let mut recovered = Vec::new();
-        open_stream(&kp, "/media/video.bin", Cursor::new(out_buf.into_inner()), &mut recovered)
-            .unwrap();
+        open_stream(
+            &kp,
+            "/media/video.bin",
+            Cursor::new(out_buf.into_inner()),
+            &mut recovered,
+        )
+        .unwrap();
         assert_eq!(recovered, compressible);
 
         let obj_id = sha3_256(b"/docs/events.json");

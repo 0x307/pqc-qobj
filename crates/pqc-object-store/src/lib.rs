@@ -100,6 +100,16 @@ impl PqcStoreConfig {
             header_cache_capacity: 4096,
         }
     }
+
+    /// Hx4FS file objects: `AES-256-GCM`, uncompressed `64 KiB` blocks, coarse padding.
+    ///
+    /// This stays off [`StoreProfile`] so existing exhaustive matches keep compiling on `0.2.5`.
+    pub fn hx4fs_file(key_epoch_id: [u8; 32]) -> Self {
+        Self {
+            qobj: QobjConfig::hx4fs_file(key_epoch_id),
+            header_cache_capacity: 4096,
+        }
+    }
 }
 
 fn to_os_err(
@@ -268,8 +278,8 @@ impl PqcObjectStore {
             ));
         }
         let hdr_bytes = self.inner.get_range(location, 0..fetch_len).await?;
-        let mut header = QobjHeader::parse_unverified(&hdr_bytes)
-            .map_err(|e| to_os_err("PqcObjectStore", e))?;
+        let mut header =
+            QobjHeader::parse_unverified(&hdr_bytes).map_err(|e| to_os_err("PqcObjectStore", e))?;
         let fdek = self.unlock_header(&header, location)?;
 
         if header.is_streaming_trailer() {
@@ -570,9 +580,9 @@ impl ObjectStore for PqcObjectStore {
         let slice =
             Bytes::copy_from_slice(&pt[logical_range.start as usize..logical_range.end as usize]);
         Ok(GetResult {
-            payload: GetResultPayload::Stream(Box::pin(futures::stream::once(async move {
-                Ok(slice)
-            }))),
+            payload: GetResultPayload::Stream(Box::pin(futures::stream::once(
+                async move { Ok(slice) },
+            ))),
             meta: logical_meta,
             range: logical_range,
             attributes: Attributes::default(),
@@ -607,7 +617,9 @@ impl ObjectStore for PqcObjectStore {
                         },
                     ));
                 }
-                out.push(Bytes::copy_from_slice(&pt[r.start as usize..r.end as usize]));
+                out.push(Bytes::copy_from_slice(
+                    &pt[r.start as usize..r.end as usize],
+                ));
             }
             return Ok(out);
         }
@@ -626,7 +638,7 @@ impl ObjectStore for PqcObjectStore {
         let phys_chunks = self.inner.get_ranges(location, &phys_ranges).await?;
         let mut out = Vec::with_capacity(ranges.len());
         for ((logical_range, first_blk, last_blk), phys_bytes) in
-            block_spans.into_iter().zip(phys_chunks.into_iter())
+            block_spans.into_iter().zip(phys_chunks)
         {
             let pt = decrypt_physical_blocks_for_range(
                 &cached.header,
@@ -735,13 +747,113 @@ mod tests {
             ..Default::default()
         };
         store
-            .put_opts(&manifest, PutPayload::from_static(b"{}"), create_opts.clone())
+            .put_opts(
+                &manifest,
+                PutPayload::from_static(b"{}"),
+                create_opts.clone(),
+            )
             .await
             .unwrap();
-        assert!(store
-            .put_opts(&manifest, PutPayload::from_static(b"{}"), create_opts)
+        assert!(
+            store
+                .put_opts(&manifest, PutPayload::from_static(b"{}"), create_opts)
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn local_dir_drive_and_hx4fs_file_roundtrip() {
+        use futures::TryStreamExt;
+        use object_store::local::LocalFileSystem;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let epoch_id = [0xD1; 32];
+        let epoch = EpochKek::from_raw_kek(epoch_id, [0xD2; 32]);
+
+        std::fs::create_dir_all(tmp.path().join("drive")).unwrap();
+        let drive_inner: Arc<dyn ObjectStore> =
+            Arc::new(LocalFileSystem::new_with_prefix(tmp.path().join("drive")).unwrap());
+        let drive = PqcObjectStore::new(
+            drive_inner,
+            MlKem1024Keypair::generate(&mut OsRng).unwrap(),
+            PqcStoreConfig::for_profile(StoreProfile::Drive, epoch_id),
+        )
+        .unwrap()
+        .with_epoch_kek(EpochKek::from_raw_kek(epoch_id, [0xD2; 32]));
+
+        let drive_loc = Path::from("docs/events.json");
+        let drive_plain = br#"{"event":"drive"}"#.repeat(400);
+        drive
+            .put(
+                &drive_loc,
+                PutPayload::from_bytes(Bytes::from(drive_plain.clone())),
+            )
             .await
-            .is_err());
+            .unwrap();
+        let drive_got = drive.get(&drive_loc).await.unwrap().bytes().await.unwrap();
+        assert_eq!(drive_got.as_ref(), drive_plain.as_slice());
+        let drive_range = drive.get_range(&drive_loc, 10..20).await.unwrap();
+        assert_eq!(drive_range.as_ref(), &drive_plain[10..20]);
+        let listed: Vec<_> = drive.list(None).try_collect().await.unwrap();
+        assert_eq!(listed.len(), 1);
+        drive
+            .put(
+                &drive_loc,
+                PutPayload::from_bytes(Bytes::from_static(b"overwrite-drive")),
+            )
+            .await
+            .unwrap();
+        let overwritten = drive.get(&drive_loc).await.unwrap().bytes().await.unwrap();
+        assert_eq!(overwritten.as_ref(), b"overwrite-drive");
+
+        std::fs::create_dir_all(tmp.path().join("hx4fs")).unwrap();
+        let hx_inner: Arc<dyn ObjectStore> =
+            Arc::new(LocalFileSystem::new_with_prefix(tmp.path().join("hx4fs")).unwrap());
+        let hx = PqcObjectStore::new(
+            hx_inner,
+            MlKem1024Keypair::generate(&mut OsRng).unwrap(),
+            PqcStoreConfig::hx4fs_file(epoch_id),
+        )
+        .unwrap()
+        .with_epoch_kek(epoch);
+
+        let hx_loc = Path::from("obj/big.bin");
+        let hx_plain: Vec<u8> = (0..70_000).map(|i| (i % 251) as u8).collect();
+        hx.put(
+            &hx_loc,
+            PutPayload::from_bytes(Bytes::copy_from_slice(&hx_plain)),
+        )
+        .await
+        .unwrap();
+        let hx_got = hx.get(&hx_loc).await.unwrap().bytes().await.unwrap();
+        assert_eq!(hx_got.as_ref(), hx_plain.as_slice());
+        let hx_range = hx.get_range(&hx_loc, 65_530..65_550).await.unwrap();
+        assert_eq!(hx_range.as_ref(), &hx_plain[65_530..65_550]);
+        let hx_listed: Vec<_> = hx.list(None).try_collect().await.unwrap();
+        assert_eq!(hx_listed.len(), 1);
+
+        let create_opts = PutOptions {
+            mode: PutMode::Create,
+            ..Default::default()
+        };
+        assert!(
+            hx.put_opts(
+                &hx_loc,
+                PutPayload::from_bytes(Bytes::from_static(b"nope")),
+                create_opts,
+            )
+            .await
+            .is_err()
+        );
+        hx.put(
+            &hx_loc,
+            PutPayload::from_bytes(Bytes::from_static(b"overwrite-hx4fs")),
+        )
+        .await
+        .unwrap();
+        let hx_over = hx.get(&hx_loc).await.unwrap().bytes().await.unwrap();
+        assert_eq!(hx_over.as_ref(), b"overwrite-hx4fs");
     }
 
     #[cfg(feature = "s3-gateway")]
@@ -801,7 +913,10 @@ mod tests {
         let list_req = "GET /lake?list-type=2&prefix=events/ HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
         let r4 = send_http(addr, list_req).await;
         assert!(r4.starts_with("HTTP/1.1 200 OK"), "LIST failed: {r4}");
-        assert!(r4.contains("<Key>events/001.bin</Key>"), "Missing key in XML: {r4}");
+        assert!(
+            r4.contains("<Key>events/001.bin</Key>"),
+            "Missing key in XML: {r4}"
+        );
 
         server.abort();
     }

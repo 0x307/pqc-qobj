@@ -11,6 +11,17 @@ Pure Post-Quantum, privacy-preserving object storage container (`QOBJ v1 / v2`) 
 | [`pqc-qobj`](crates/pqc-qobj/Cargo.toml) | `QOBJ v1 / v2` random-access, parallel (`rayon`), streaming block-encrypted container (`ML-KEM-1024`, `EpochKek` 192 B compact header, `KMAC256`, `XChaCha20-Poly1305` / HW `AES-256-GCM`, LZ4, coarse DP size tiers, and `pqc-privacy` RS self-healing). |
 | [`pqc-object-store`](crates/pqc-object-store/Cargo.toml) | Drop-in `object_store::ObjectStore` decorator with true $O(\text{BlockSize})$ streaming `MultipartUpload`, 1-RTT coalesced full reads, $O(1)$ range reads, atomic `PutMode::Create` fencing, and an Axum S3-equivalent HTTP/2 gateway (`s3-gateway` feature). |
 
+## 0.2.5
+
+Patch release for folder tools. Published `0.2.4` stays unchanged.
+
+- `EpochKek::from_raw_kek` rebuilds an epoch from a folder KEK that was wrapped to more than one ML-KEM-1024 recipient. `encapsulate` remains bound to one recipient transcript.
+- `QobjConfig::hx4fs_file` seals Hx4FS file objects as `AES-256-GCM`, uncompressed `64 KiB` blocks, with coarse padding so range reads stay block-local.
+- `PqcStoreConfig::hx4fs_file` uses that profile. `StoreProfile` is unchanged, including Drive/Mail LZ4 + XChaCha.
+- Drive-profile seal, open, range read, list, and overwrite are covered on a local directory backend.
+
+FUSE and WinFsp stay out of these crates.
+
 ## Quick Start
 
 ```bash
