@@ -28,8 +28,8 @@ pub use codec::{
     seal_stream_seekable,
 };
 pub use crypto::{
-    AEAD_TAG_BYTES, CipherSuite, EpochKek, ML_KEM_1024_CT_BYTES, path_commitment, random_bytes,
-    sha3_256, sha3_512,
+    AEAD_TAG_BYTES, CipherSuite, EPOCH_KEK_WRAP_NONCE_BYTES, EpochKek, ML_KEM_1024_CT_BYTES,
+    WRAPPED_EPOCH_KEK_BYTES, WrappedEpochKek, path_commitment, random_bytes, sha3_256, sha3_512,
 };
 pub use erasure::{
     DEFAULT_ARCHIVE_RS_K, DEFAULT_ARCHIVE_RS_N, QobjErasureShard, ReconstructedStripe,
@@ -481,5 +481,115 @@ mod tests {
         let rebuilt = reconstruct_rs_stripe(&obj_id, &stripe_hash, &damaged).unwrap();
         assert!(rebuilt.healed);
         assert_eq!(rebuilt.bytes, sealed);
+    }
+
+    #[test]
+    fn multi_recipient_epoch_kek_zero_copy_wrap_unwrap_and_fail_closed() {
+        let alice = MlKem1024Keypair::generate(&mut OsRng).unwrap();
+        let bob = MlKem1024Keypair::generate(&mut OsRng).unwrap();
+        let carol_unauth = MlKem1024Keypair::generate(&mut OsRng).unwrap();
+
+        let epoch_id = [0xD3; 32];
+        let shared_epoch = EpochKek::generate_shared(epoch_id);
+        let cfg = QobjConfig::streaming_high_throughput(epoch_id);
+        let plaintext = b"zero-copy multi-recipient QOBJ v2 parquet payload";
+        let (hdr, sealed) = seal_bytes_with_epoch(
+            &shared_epoch,
+            "shares/table/part-0.parquet",
+            plaintext,
+            &cfg,
+        )
+        .unwrap();
+        assert_eq!(hdr.cipher_suite(), CipherSuite::Aes256Gcm);
+
+        let aad = b"share-001|dataset-a";
+        let alice_pk = alice.public_key();
+        let bob_pk = bob.public_key();
+        let wrapped = shared_epoch
+            .wrap_for_recipients(
+                &[("did:aethel:alice", &alice_pk), ("did:aethel:bob", &bob_pk)],
+                aad,
+            )
+            .unwrap();
+        assert_eq!(wrapped.len(), 2);
+        assert_eq!(wrapped[0].kem_ciphertext.len(), ML_KEM_1024_CT_BYTES);
+        assert_eq!(wrapped[0].wrapped_kek.len(), WRAPPED_EPOCH_KEK_BYTES);
+
+        // Both Alice and Bob unwrap the identical EpochKek and decrypt the exact same ciphertext
+        let alice_epoch = EpochKek::unwrap_from_recipients(&alice, &wrapped, aad).unwrap();
+        let bob_epoch = EpochKek::unwrap_from_recipients(&bob, &wrapped, aad).unwrap();
+        assert_eq!(*alice_epoch.raw_kek_bytes(), *shared_epoch.raw_kek_bytes());
+        assert_eq!(*bob_epoch.raw_kek_bytes(), *shared_epoch.raw_kek_bytes());
+
+        let (_, pt_a) =
+            open_bytes_with_epoch(&alice_epoch, "shares/table/part-0.parquet", &sealed).unwrap();
+        let (_, pt_b) =
+            open_bytes_with_epoch(&bob_epoch, "shares/table/part-0.parquet", &sealed).unwrap();
+        assert_eq!(pt_a.as_slice(), plaintext);
+        assert_eq!(pt_b.as_slice(), plaintext);
+
+        // Unauthorized Carol fails closed
+        assert!(matches!(
+            EpochKek::unwrap_from_recipients(&carol_unauth, &wrapped, aad),
+            Err(QobjError::TamperDetected(_))
+        ));
+
+        // Wrong AAD fails closed
+        assert!(matches!(
+            EpochKek::unwrap_from_recipient(&alice, &wrapped[0], b"wrong-aad"),
+            Err(QobjError::TamperDetected(_))
+        ));
+
+        // Tampering with recipient_id, key_epoch_id, wrap_nonce, kem_ciphertext, or wrapped_kek fails closed
+        let mut bad_recipient = wrapped[0].clone();
+        bad_recipient.recipient_id = "did:aethel:eve".into();
+        assert!(matches!(
+            EpochKek::unwrap_from_recipient(&alice, &bad_recipient, aad),
+            Err(QobjError::TamperDetected(_))
+        ));
+
+        let mut bad_epoch = wrapped[0].clone();
+        bad_epoch.key_epoch_id[0] ^= 0x01;
+        assert!(matches!(
+            EpochKek::unwrap_from_recipient(&alice, &bad_epoch, aad),
+            Err(QobjError::TamperDetected(_))
+        ));
+
+        let mut bad_nonce = wrapped[0].clone();
+        bad_nonce.wrap_nonce[0] ^= 0x80;
+        assert!(matches!(
+            EpochKek::unwrap_from_recipient(&alice, &bad_nonce, aad),
+            Err(QobjError::TamperDetected(_))
+        ));
+
+        let mut bad_ct = wrapped[0].clone();
+        bad_ct.kem_ciphertext[10] ^= 0x01;
+        assert!(matches!(
+            EpochKek::unwrap_from_recipient(&alice, &bad_ct, aad),
+            Err(QobjError::TamperDetected(_))
+        ));
+
+        let mut bad_wrapped = wrapped[0].clone();
+        bad_wrapped.wrapped_kek[0] ^= 0x01;
+        assert!(matches!(
+            EpochKek::unwrap_from_recipient(&alice, &bad_wrapped, aad),
+            Err(QobjError::TamperDetected(_))
+        ));
+
+        // Empty list & duplicate recipient_id fail closed
+        assert!(matches!(
+            shared_epoch.wrap_for_recipients(&[], aad),
+            Err(QobjError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            shared_epoch.wrap_for_recipients(
+                &[
+                    ("did:aethel:alice", &alice_pk),
+                    ("did:aethel:alice", &bob_pk)
+                ],
+                aad
+            ),
+            Err(QobjError::InvalidInput(_))
+        ));
     }
 }
