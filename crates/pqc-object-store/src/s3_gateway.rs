@@ -60,6 +60,21 @@ fn map_os_err(err: object_store::Error) -> Response {
         object_store::Error::AlreadyExists { .. } | object_store::Error::Precondition { .. } => {
             (StatusCode::PRECONDITION_FAILED, "PreconditionFailed").into_response()
         }
+        object_store::Error::Generic { ref source, .. } => {
+            if let Some(pqc_err) = source.downcast_ref::<crate::PqcStoreError>() {
+                match pqc_err {
+                    crate::PqcStoreError::EpochRevoked { .. } => {
+                        return (StatusCode::GONE, "EpochRevoked").into_response();
+                    }
+                    crate::PqcStoreError::VaultLocked
+                    | crate::PqcStoreError::EpochKeyMissing { .. } => {
+                        return (StatusCode::FORBIDDEN, "AccessDenied").into_response();
+                    }
+                    _ => {}
+                }
+            }
+            (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response()
+        }
         other => (StatusCode::INTERNAL_SERVER_ERROR, other.to_string()).into_response(),
     }
 }
