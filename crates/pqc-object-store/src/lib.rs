@@ -17,6 +17,7 @@ pub mod cache;
 #[cfg(feature = "s3-gateway")]
 pub mod s3_gateway;
 
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::ops::Range;
 use std::sync::Arc;
@@ -54,9 +55,209 @@ pub enum PqcStoreError {
     ObjectStore(#[from] object_store::Error),
     #[error("vault or ephemeral cache key is locked/zeroized (fail-closed)")]
     VaultLocked,
+    #[error("key epoch {} has been revoked (fail-closed)", hex::encode(.key_epoch_id))]
+    EpochRevoked { key_epoch_id: [u8; 32] },
+    #[error("no EpochKek registered for key epoch {}", hex::encode(.key_epoch_id))]
+    EpochKeyMissing { key_epoch_id: [u8; 32] },
 }
 
 pub type Result<T> = std::result::Result<T, PqcStoreError>;
+
+/// Outcome of resolving an [`EpochKek`] for a given `(key_epoch_id, object_path)`.
+pub enum EpochKeyLookup {
+    /// Epoch key is active and authorized for this object.
+    Found(Box<EpochKek>),
+    /// Epoch or share grant was explicitly revoked — fail closed (`HTTP 410 Gone` in S3 gateway).
+    Revoked,
+    /// No key is currently loaded for this epoch (e.g., unknown or purged on tenant shred).
+    NotFound,
+}
+
+/// Pluggable multi-epoch / multi-recipient [`EpochKek`] resolver for [`PqcObjectStore`].
+///
+/// Enables $O(1)$ range reads across historical rotated epochs and zero-copy multi-recipient
+/// shares while enforcing instant fail-closed revocation without re-encrypting ciphertext.
+pub trait EpochKeyResolver: Send + Sync {
+    /// Resolve the [`EpochKek`] for `key_epoch_id` and logical `object_path`.
+    fn resolve_epoch(&self, key_epoch_id: &[u8; 32], object_path: &str) -> EpochKeyLookup;
+
+    /// Resolve the [`EpochKek`] for `key_epoch_id`, `object_path`, and an optional zero-copy
+    /// multi-recipient caller (`recipient_id`, e.g. from `x-pqc-recipient-id` in S3 gateway).
+    ///
+    /// Defaults to [`Self::resolve_epoch`] when recipient-scoped grants are not used.
+    fn resolve_epoch_for_recipient(
+        &self,
+        key_epoch_id: &[u8; 32],
+        object_path: &str,
+        recipient_id: Option<&str>,
+    ) -> EpochKeyLookup {
+        let _ = recipient_id;
+        self.resolve_epoch(key_epoch_id, object_path)
+    }
+}
+
+/// Thread-safe in-memory multi-epoch & multi-recipient keyring implementing [`EpochKeyResolver`].
+///
+/// Supports monotonic global epoch revocation (`revoke_epoch`), per-recipient share revocation
+/// (`revoke_recipient_epoch` → `HTTP 410 Gone` for the revoked recipient while other recipients
+/// reading the same zero-copy ciphertext continue uninterrupted), and full tenant shred
+/// (`clear_all`).
+#[derive(Default)]
+pub struct InMemoryEpochKeyRing {
+    epochs: RwLock<HashMap<[u8; 32], EpochKek>>,
+    revoked: RwLock<HashSet<[u8; 32]>>,
+    recipient_epochs: RwLock<HashMap<(String, [u8; 32]), EpochKek>>,
+    revoked_recipients: RwLock<HashSet<(String, [u8; 32])>>,
+}
+
+impl fmt::Debug for InMemoryEpochKeyRing {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("InMemoryEpochKeyRing")
+            .field("active_epochs", &self.epochs.read().len())
+            .field("revoked_epochs", &self.revoked.read().len())
+            .field("recipient_grants", &self.recipient_epochs.read().len())
+            .field(
+                "revoked_recipient_grants",
+                &self.revoked_recipients.read().len(),
+            )
+            .finish()
+    }
+}
+
+impl InMemoryEpochKeyRing {
+    /// Create an empty multi-epoch keyring.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Create a multi-epoch keyring pre-populated with `epochs`.
+    pub fn with_epochs(epochs: impl IntoIterator<Item = EpochKek>) -> Self {
+        let mut map = HashMap::new();
+        for ek in epochs {
+            map.insert(ek.key_epoch_id, ek);
+        }
+        Self {
+            epochs: RwLock::new(map),
+            revoked: RwLock::new(HashSet::new()),
+            recipient_epochs: RwLock::new(HashMap::new()),
+            revoked_recipients: RwLock::new(HashSet::new()),
+        }
+    }
+
+    /// Register an active [`EpochKek`]. Returns `false` and refuses insertion if that
+    /// `key_epoch_id` was already revoked (monotonic fail-closed revocation).
+    pub fn insert_epoch(&self, epoch: EpochKek) -> bool {
+        if self.revoked.read().contains(&epoch.key_epoch_id) {
+            return false;
+        }
+        self.epochs.write().insert(epoch.key_epoch_id, epoch);
+        true
+    }
+
+    /// Register a recipient-scoped zero-copy [`EpochKek`] grant (e.g. unwrapped from a
+    /// [`pqc_qobj::WrappedEpochKek`]). Fails closed (`false`) if either the global epoch or the
+    /// `(recipient_id, key_epoch_id)` pair was previously revoked.
+    pub fn insert_recipient_epoch(&self, recipient_id: impl Into<String>, epoch: EpochKek) -> bool {
+        let recipient_id = recipient_id.into();
+        if self.revoked.read().contains(&epoch.key_epoch_id)
+            || self
+                .revoked_recipients
+                .read()
+                .contains(&(recipient_id.clone(), epoch.key_epoch_id))
+        {
+            return false;
+        }
+        self.recipient_epochs
+            .write()
+            .insert((recipient_id, epoch.key_epoch_id), epoch);
+        true
+    }
+
+    /// Immediately revoke `key_epoch_id` globally: drops & zeroizes its in-RAM [`EpochKek`] and
+    /// records the epoch as revoked so all subsequent reads fail closed with
+    /// [`PqcStoreError::EpochRevoked`].
+    pub fn revoke_epoch(&self, key_epoch_id: [u8; 32]) -> bool {
+        let existed = self.epochs.write().remove(&key_epoch_id).is_some();
+        self.recipient_epochs
+            .write()
+            .retain(|(_, eid), _| *eid != key_epoch_id);
+        self.revoked.write().insert(key_epoch_id);
+        existed
+    }
+
+    /// Immediately revoke a single recipient's grant for `key_epoch_id` without disrupting other
+    /// recipients sharing the same zero-copy `QOBJ v2` ciphertext.
+    pub fn revoke_recipient_epoch(&self, recipient_id: &str, key_epoch_id: [u8; 32]) -> bool {
+        let key = (recipient_id.to_string(), key_epoch_id);
+        let existed = self.recipient_epochs.write().remove(&key).is_some();
+        self.revoked_recipients.write().insert(key);
+        existed
+    }
+
+    /// Check whether `key_epoch_id` has been globally revoked.
+    pub fn is_revoked(&self, key_epoch_id: &[u8; 32]) -> bool {
+        self.revoked.read().contains(key_epoch_id)
+    }
+
+    /// Check whether `(recipient_id, key_epoch_id)` has been revoked.
+    pub fn is_recipient_revoked(&self, recipient_id: &str, key_epoch_id: &[u8; 32]) -> bool {
+        self.revoked.read().contains(key_epoch_id)
+            || self
+                .revoked_recipients
+                .read()
+                .contains(&(recipient_id.to_string(), *key_epoch_id))
+    }
+
+    /// Drop & zeroize all loaded [`EpochKek`]s in RAM (for cryptographic tenant shred).
+    pub fn clear_all(&self) {
+        self.epochs.write().clear();
+        self.recipient_epochs.write().clear();
+    }
+
+    /// Number of active loaded epochs.
+    pub fn len(&self) -> usize {
+        self.epochs.read().len()
+    }
+
+    /// Returns `true` if no active epochs are currently loaded.
+    pub fn is_empty(&self) -> bool {
+        self.epochs.read().is_empty()
+    }
+}
+
+impl EpochKeyResolver for InMemoryEpochKeyRing {
+    fn resolve_epoch(&self, key_epoch_id: &[u8; 32], _object_path: &str) -> EpochKeyLookup {
+        if self.revoked.read().contains(key_epoch_id) {
+            return EpochKeyLookup::Revoked;
+        }
+        match self.epochs.read().get(key_epoch_id) {
+            Some(ek) => EpochKeyLookup::Found(Box::new(ek.clone())),
+            None => EpochKeyLookup::NotFound,
+        }
+    }
+
+    fn resolve_epoch_for_recipient(
+        &self,
+        key_epoch_id: &[u8; 32],
+        object_path: &str,
+        recipient_id: Option<&str>,
+    ) -> EpochKeyLookup {
+        let Some(rid) = recipient_id else {
+            return self.resolve_epoch(key_epoch_id, object_path);
+        };
+        if self.revoked.read().contains(key_epoch_id) {
+            return EpochKeyLookup::Revoked;
+        }
+        let key = (rid.to_string(), *key_epoch_id);
+        if self.revoked_recipients.read().contains(&key) {
+            return EpochKeyLookup::Revoked;
+        }
+        match self.recipient_epochs.read().get(&key) {
+            Some(ek) => EpochKeyLookup::Found(Box::new(ek.clone())),
+            None => EpochKeyLookup::NotFound,
+        }
+    }
+}
 
 /// High-level storage profile selecting optimal `QOBJ v1 / v2` defaults.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -127,6 +328,7 @@ pub struct PqcObjectStore {
     inner: Arc<dyn ObjectStore>,
     kem_keypair: Arc<RwLock<Option<MlKem1024Keypair>>>,
     epoch_kek: Arc<RwLock<Option<EpochKek>>>,
+    epoch_resolver: Arc<RwLock<Option<Arc<dyn EpochKeyResolver>>>>,
     config: PqcStoreConfig,
     header_cache: Arc<ZeroizingHeaderCache>,
 }
@@ -159,6 +361,7 @@ impl PqcObjectStore {
             inner,
             kem_keypair: Arc::new(RwLock::new(Some(kem_keypair))),
             epoch_kek: Arc::new(RwLock::new(None)),
+            epoch_resolver: Arc::new(RwLock::new(None)),
             config,
             header_cache: Arc::new(ZeroizingHeaderCache::new(cap)),
         })
@@ -170,9 +373,29 @@ impl PqcObjectStore {
         self
     }
 
-    /// Rotate or install an active [`EpochKek`] at runtime.
+    /// Install a pluggable multi-epoch / multi-recipient [`EpochKeyResolver`] for reading
+    /// objects across historical rotated epochs and zero-copy shares with instant revocation.
+    pub fn with_epoch_resolver(self, resolver: Arc<dyn EpochKeyResolver>) -> Self {
+        *self.epoch_resolver.write() = Some(resolver);
+        self
+    }
+
+    /// Replace or clear the runtime [`EpochKeyResolver`], clearing the header cache so stale
+    /// FDEKs from prior epochs cannot linger in RAM.
+    pub fn set_epoch_resolver(&self, resolver: Option<Arc<dyn EpochKeyResolver>>) {
+        self.header_cache.clear_and_zeroize();
+        *self.epoch_resolver.write() = resolver;
+    }
+
+    /// Rotate or install an active write [`EpochKek`] at runtime.
     pub fn set_epoch_kek(&self, epoch_kek: Option<EpochKek>) {
         *self.epoch_kek.write() = epoch_kek;
+    }
+
+    /// Clear & zeroize all cached `(QobjHeader, FDEK)` entries in RAM immediately (e.g., on
+    /// epoch revocation or tenant crypto-shred).
+    pub fn invalidate_header_cache(&self) {
+        self.header_cache.clear_and_zeroize();
     }
 
     pub fn inner_store(&self) -> &Arc<dyn ObjectStore> {
@@ -183,10 +406,12 @@ impl PqcObjectStore {
         &self.config
     }
 
-    /// Fail-closed lock & zeroize all in-RAM `ML-KEM-1024` secret keys, `EpochKek`, and cached FDEKs.
+    /// Fail-closed lock & zeroize all in-RAM `ML-KEM-1024` secret keys, `EpochKek`, resolver
+    /// reference, and cached FDEKs.
     pub fn lock_and_zeroize(&self) {
         self.header_cache.clear_and_zeroize();
         *self.epoch_kek.write() = None;
+        *self.epoch_resolver.write() = None;
         *self.kem_keypair.write() = None;
     }
 
@@ -212,18 +437,94 @@ impl PqcObjectStore {
             .map_err(|e| to_os_err("PqcObjectStore", e))
     }
 
+    fn resolve_epoch_for_read(
+        &self,
+        key_epoch_id: &[u8; 32],
+        location: &Path,
+        recipient_id: Option<&str>,
+    ) -> object_store::Result<EpochKek> {
+        if let Some(resolver) = self.epoch_resolver.read().as_ref().cloned() {
+            match resolver.resolve_epoch_for_recipient(
+                key_epoch_id,
+                location.as_ref(),
+                recipient_id,
+            ) {
+                EpochKeyLookup::Found(ek) => return Ok(*ek),
+                EpochKeyLookup::Revoked => {
+                    if recipient_id.is_none() {
+                        self.header_cache.invalidate_path_prefix(location.as_ref());
+                    }
+                    return Err(to_os_err(
+                        "PqcObjectStore",
+                        PqcStoreError::EpochRevoked {
+                            key_epoch_id: *key_epoch_id,
+                        },
+                    ));
+                }
+                EpochKeyLookup::NotFound => {
+                    if recipient_id.is_none()
+                        && let Some(ref active) = *self.epoch_kek.read()
+                        && active.key_epoch_id == *key_epoch_id
+                    {
+                        return Ok(active.clone());
+                    }
+                    if recipient_id.is_none() {
+                        self.header_cache.invalidate_path_prefix(location.as_ref());
+                    }
+                    return Err(to_os_err(
+                        "PqcObjectStore",
+                        PqcStoreError::EpochKeyMissing {
+                            key_epoch_id: *key_epoch_id,
+                        },
+                    ));
+                }
+            }
+        }
+        if recipient_id.is_some() {
+            return Err(to_os_err(
+                "PqcObjectStore",
+                PqcStoreError::EpochKeyMissing {
+                    key_epoch_id: *key_epoch_id,
+                },
+            ));
+        }
+        let ek_guard = self.epoch_kek.read();
+        let ek = ek_guard
+            .as_ref()
+            .ok_or_else(|| to_os_err("PqcObjectStore", PqcStoreError::VaultLocked))?;
+        Ok(ek.clone())
+    }
+
+    fn cached_header_if_valid(
+        &self,
+        cache_key: &str,
+        location: &Path,
+        recipient_id: Option<&str>,
+    ) -> object_store::Result<Option<CachedQobjHeader>> {
+        let Some(cached) = self.header_cache.get(cache_key) else {
+            return Ok(None);
+        };
+        if cached.header.is_epoch_kek() {
+            // Re-validate epoch & recipient liveness on every cache hit so revoked/shredded
+            // epochs or revoked recipients NEVER serve bytes from a warm FDEK cache entry.
+            self.resolve_epoch_for_read(&cached.header.key_epoch_id, location, recipient_id)?;
+        } else if self.kem_keypair.read().is_none() {
+            self.header_cache.invalidate_path_prefix(location.as_ref());
+            return Err(to_os_err("PqcObjectStore", PqcStoreError::VaultLocked));
+        }
+        Ok(Some(cached))
+    }
+
     fn unlock_header(
         &self,
         header: &QobjHeader,
         location: &Path,
+        recipient_id: Option<&str>,
     ) -> object_store::Result<Zeroizing<[u8; 32]>> {
         if header.is_epoch_kek() {
-            let ek_guard = self.epoch_kek.read();
-            let ek = ek_guard
-                .as_ref()
-                .ok_or_else(|| to_os_err("PqcObjectStore", PqcStoreError::VaultLocked))?;
+            let ek = self.resolve_epoch_for_read(&header.key_epoch_id, location, recipient_id)?;
             header
-                .verify_and_unlock_with_epoch(ek, location.as_ref())
+                .verify_and_unlock_with_epoch(&ek, location.as_ref())
                 .map_err(|e| to_os_err("PqcObjectStore", e))
         } else {
             let guard = self.kem_keypair.read();
@@ -252,6 +553,7 @@ impl PqcObjectStore {
         &self,
         location: &Path,
         if_match: Option<&str>,
+        recipient_id: Option<&str>,
     ) -> object_store::Result<(CachedQobjHeader, ObjectMeta)> {
         let phys_meta = self.inner.head(location).await?;
         if let Some(expected_etag) = if_match
@@ -264,7 +566,7 @@ impl PqcObjectStore {
         }
 
         let cache_key = Self::make_cache_key(location, &phys_meta);
-        if let Some(cached) = self.header_cache.get(&cache_key) {
+        if let Some(cached) = self.cached_header_if_valid(&cache_key, location, recipient_id)? {
             let mut logical_meta = phys_meta;
             logical_meta.size = cached.header.plaintext_len;
             return Ok((cached, logical_meta));
@@ -280,7 +582,7 @@ impl PqcObjectStore {
         let hdr_bytes = self.inner.get_range(location, 0..fetch_len).await?;
         let mut header =
             QobjHeader::parse_unverified(&hdr_bytes).map_err(|e| to_os_err("PqcObjectStore", e))?;
-        let fdek = self.unlock_header(&header, location)?;
+        let fdek = self.unlock_header(&header, location, recipient_id)?;
 
         if header.is_streaming_trailer() {
             if phys_meta.size < header.header_bytes() as u64 + QOBJ_TRAILER_BYTES as u64 {
@@ -305,6 +607,132 @@ impl PqcObjectStore {
         let mut logical_meta = phys_meta;
         logical_meta.size = cached.header.plaintext_len;
         Ok((cached, logical_meta))
+    }
+
+    /// Execute a zero-copy full, `HEAD`, or `Range` read scoped to an optional multi-recipient
+    /// caller (`recipient_id`). Enforces per-recipient grant lookup and immediate fail-closed
+    /// revocation (`PqcStoreError::EpochRevoked` → `HTTP 410 Gone`).
+    pub async fn get_opts_for_recipient(
+        &self,
+        location: &Path,
+        options: GetOptions,
+        recipient_id: Option<&str>,
+    ) -> object_store::Result<GetResult> {
+        if options.range.is_none() && !options.head {
+            let inner_res = self.inner.get_opts(location, options).await?;
+            let phys_meta = inner_res.meta.clone();
+            let full_raw = inner_res.bytes().await?;
+
+            let mut header = QobjHeader::parse_unverified(&full_raw)
+                .map_err(|e| to_os_err("PqcObjectStore", e))?;
+            let cache_key = Self::make_cache_key(location, &phys_meta);
+            let fdek = if let Some(cached) =
+                self.cached_header_if_valid(&cache_key, location, recipient_id)?
+            {
+                cached.fdek
+            } else {
+                self.unlock_header(&header, location, recipient_id)?
+            };
+
+            let pt = open_bytes_with_fdek(&mut header, &fdek, &full_raw)
+                .map_err(|e| to_os_err("PqcObjectStore", e))?;
+            let len = pt.len() as u64;
+
+            self.header_cache.put(
+                cache_key,
+                CachedQobjHeader {
+                    header: header.clone(),
+                    fdek,
+                },
+            );
+
+            let mut logical_meta = phys_meta;
+            logical_meta.size = len;
+            let out = Bytes::from(pt.to_vec());
+            return Ok(GetResult {
+                payload: GetResultPayload::Stream(Box::pin(futures::stream::once(async move {
+                    Ok(out)
+                }))),
+                meta: logical_meta,
+                range: 0..len,
+                attributes: Attributes::default(),
+                extensions: Default::default(),
+            });
+        }
+
+        let (cached, logical_meta) = self
+            .load_and_unlock_header(location, options.if_match.as_deref(), recipient_id)
+            .await?;
+
+        if options.head {
+            return Ok(GetResult {
+                payload: GetResultPayload::Stream(Box::pin(futures::stream::empty())),
+                meta: logical_meta,
+                range: 0..0,
+                attributes: Attributes::default(),
+                extensions: Default::default(),
+            });
+        }
+
+        let req_range = options.range.expect("range must be Some here");
+        let logical_range = Self::resolve_logical_range(&req_range, cached.header.plaintext_len)?;
+
+        if !cached.header.is_lz4_compressed() {
+            if logical_range.start == logical_range.end {
+                return Ok(GetResult {
+                    payload: GetResultPayload::Stream(Box::pin(futures::stream::once(async {
+                        Ok(Bytes::new())
+                    }))),
+                    meta: logical_meta,
+                    range: logical_range,
+                    attributes: Attributes::default(),
+                    extensions: Default::default(),
+                });
+            }
+
+            let (phys_range, first_blk, last_blk) = cached
+                .header
+                .physical_range_for_logical(logical_range.clone())
+                .map_err(|e| to_os_err("PqcObjectStore", e))?;
+
+            let phys_bytes = self.inner.get_range(location, phys_range).await?;
+            let pt = decrypt_physical_blocks_for_range(
+                &cached.header,
+                &cached.fdek,
+                logical_range.clone(),
+                first_blk,
+                last_blk,
+                &phys_bytes,
+            )
+            .map_err(|e| to_os_err("PqcObjectStore", e))?;
+
+            let out = Bytes::from(pt.to_vec());
+            return Ok(GetResult {
+                payload: GetResultPayload::Stream(Box::pin(futures::stream::once(async move {
+                    Ok(out)
+                }))),
+                meta: logical_meta,
+                range: logical_range,
+                attributes: Attributes::default(),
+                extensions: Default::default(),
+            });
+        }
+
+        let full_raw = self.inner.get(location).await?.bytes().await?;
+        let mut hdr = cached.header.clone();
+        let pt = open_bytes_with_fdek(&mut hdr, &cached.fdek, &full_raw)
+            .map_err(|e| to_os_err("PqcObjectStore", e))?;
+        let slice =
+            Bytes::copy_from_slice(&pt[logical_range.start as usize..logical_range.end as usize]);
+        Ok(GetResult {
+            payload: GetResultPayload::Stream(Box::pin(futures::stream::once(
+                async move { Ok(slice) },
+            ))),
+            meta: logical_meta,
+            range: logical_range,
+            attributes: Attributes::default(),
+            extensions: Default::default(),
+        })
     }
 
     fn resolve_logical_range(
@@ -472,122 +900,7 @@ impl ObjectStore for PqcObjectStore {
         location: &Path,
         options: GetOptions,
     ) -> object_store::Result<GetResult> {
-        // ── 1-RTT Coalesced Fast-Path for Full Object Reads (no range, no head-only) ──
-        if options.range.is_none() && !options.head {
-            let inner_res = self.inner.get_opts(location, options).await?;
-            let phys_meta = inner_res.meta.clone();
-            let full_raw = inner_res.bytes().await?;
-
-            let mut header = QobjHeader::parse_unverified(&full_raw)
-                .map_err(|e| to_os_err("PqcObjectStore", e))?;
-            let cache_key = Self::make_cache_key(location, &phys_meta);
-            let fdek = if let Some(cached) = self.header_cache.get(&cache_key) {
-                cached.fdek
-            } else {
-                self.unlock_header(&header, location)?
-            };
-
-            let pt = open_bytes_with_fdek(&mut header, &fdek, &full_raw)
-                .map_err(|e| to_os_err("PqcObjectStore", e))?;
-            let len = pt.len() as u64;
-
-            self.header_cache.put(
-                cache_key,
-                CachedQobjHeader {
-                    header: header.clone(),
-                    fdek,
-                },
-            );
-
-            let mut logical_meta = phys_meta;
-            logical_meta.size = len;
-            let out = Bytes::from(pt.to_vec());
-            return Ok(GetResult {
-                payload: GetResultPayload::Stream(Box::pin(futures::stream::once(async move {
-                    Ok(out)
-                }))),
-                meta: logical_meta,
-                range: 0..len,
-                attributes: Attributes::default(),
-                extensions: Default::default(),
-            });
-        }
-
-        // ── Head-only or Byte-Range Read Path ──
-        let (cached, logical_meta) = self
-            .load_and_unlock_header(location, options.if_match.as_deref())
-            .await?;
-
-        if options.head {
-            return Ok(GetResult {
-                payload: GetResultPayload::Stream(Box::pin(futures::stream::empty())),
-                meta: logical_meta,
-                range: 0..0,
-                attributes: Attributes::default(),
-                extensions: Default::default(),
-            });
-        }
-
-        let req_range = options.range.expect("range must be Some here");
-        let logical_range = Self::resolve_logical_range(&req_range, cached.header.plaintext_len)?;
-
-        if !cached.header.is_lz4_compressed() {
-            if logical_range.start == logical_range.end {
-                return Ok(GetResult {
-                    payload: GetResultPayload::Stream(Box::pin(futures::stream::once(async {
-                        Ok(Bytes::new())
-                    }))),
-                    meta: logical_meta,
-                    range: logical_range,
-                    attributes: Attributes::default(),
-                    extensions: Default::default(),
-                });
-            }
-
-            let (phys_range, first_blk, last_blk) = cached
-                .header
-                .physical_range_for_logical(logical_range.clone())
-                .map_err(|e| to_os_err("PqcObjectStore", e))?;
-
-            let phys_bytes = self.inner.get_range(location, phys_range).await?;
-            let pt = decrypt_physical_blocks_for_range(
-                &cached.header,
-                &cached.fdek,
-                logical_range.clone(),
-                first_blk,
-                last_blk,
-                &phys_bytes,
-            )
-            .map_err(|e| to_os_err("PqcObjectStore", e))?;
-
-            let out = Bytes::from(pt.to_vec());
-            return Ok(GetResult {
-                payload: GetResultPayload::Stream(Box::pin(futures::stream::once(async move {
-                    Ok(out)
-                }))),
-                meta: logical_meta,
-                range: logical_range,
-                attributes: Attributes::default(),
-                extensions: Default::default(),
-            });
-        }
-
-        // Compressed object range fallback
-        let full_raw = self.inner.get(location).await?.bytes().await?;
-        let mut hdr = cached.header.clone();
-        let pt = open_bytes_with_fdek(&mut hdr, &cached.fdek, &full_raw)
-            .map_err(|e| to_os_err("PqcObjectStore", e))?;
-        let slice =
-            Bytes::copy_from_slice(&pt[logical_range.start as usize..logical_range.end as usize]);
-        Ok(GetResult {
-            payload: GetResultPayload::Stream(Box::pin(futures::stream::once(
-                async move { Ok(slice) },
-            ))),
-            meta: logical_meta,
-            range: logical_range,
-            attributes: Attributes::default(),
-            extensions: Default::default(),
-        })
+        self.get_opts_for_recipient(location, options, None).await
     }
 
     async fn get_ranges(
@@ -598,7 +911,7 @@ impl ObjectStore for PqcObjectStore {
         if ranges.is_empty() {
             return Ok(Vec::new());
         }
-        let (cached, _meta) = self.load_and_unlock_header(location, None).await?;
+        let (cached, _meta) = self.load_and_unlock_header(location, None, None).await?;
 
         if cached.header.is_lz4_compressed() {
             let full_raw = self.inner.get(location).await?.bytes().await?;
@@ -916,6 +1229,254 @@ mod tests {
         assert!(
             r4.contains("<Key>events/001.bin</Key>"),
             "Missing key in XML: {r4}"
+        );
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn multi_epoch_resolver_rotation_range_reads_and_revocation() {
+        let kp = MlKem1024Keypair::generate(&mut OsRng).unwrap();
+        let epoch1_id = [0x11; 32];
+        let epoch2_id = [0x22; 32];
+        let epoch1 = EpochKek::generate_shared(epoch1_id);
+        let epoch2 = EpochKek::generate_shared(epoch2_id);
+
+        let keyring = Arc::new(InMemoryEpochKeyRing::with_epochs([
+            epoch1.clone(),
+            epoch2.clone(),
+        ]));
+        let inner: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let cfg = PqcStoreConfig::for_profile(StoreProfile::StreamingHighThroughput, epoch1_id);
+        let store = PqcObjectStore::new(inner, kp, cfg)
+            .unwrap()
+            .with_epoch_kek(epoch1)
+            .with_epoch_resolver(Arc::clone(&keyring) as Arc<dyn EpochKeyResolver>);
+
+        // Write object 1 under epoch 1
+        let p1 = Path::from("tenant/epoch1.parquet");
+        let data1: Vec<u8> = (0..(140 * 1024)).map(|i| (i % 251) as u8).collect();
+        store
+            .put(&p1, PutPayload::from_bytes(Bytes::from(data1.clone())))
+            .await
+            .unwrap();
+
+        // Rotate active write epoch to epoch 2 and write object 2
+        store.set_epoch_kek(Some(epoch2));
+        let p2 = Path::from("tenant/epoch2.parquet");
+        let data2: Vec<u8> = (0..(90 * 1024)).map(|i| ((i * 3) % 251) as u8).collect();
+        store
+            .put(&p2, PutPayload::from_bytes(Bytes::from(data2.clone())))
+            .await
+            .unwrap();
+
+        // Both historical epoch1 and active epoch2 support full GET & O(1) range reads
+        let got1 = store.get(&p1).await.unwrap().bytes().await.unwrap();
+        assert_eq!(got1.as_ref(), data1.as_slice());
+        let range1 = store.get_range(&p1, 65_500..65_600).await.unwrap();
+        assert_eq!(range1.as_ref(), &data1[65_500..65_600]);
+
+        let got2 = store.get(&p2).await.unwrap().bytes().await.unwrap();
+        assert_eq!(got2.as_ref(), data2.as_slice());
+        let range2 = store.get_range(&p2, 10_000..10_500).await.unwrap();
+        assert_eq!(range2.as_ref(), &data2[10_000..10_500]);
+
+        // Revoke epoch 1 while header cache is warm -> immediate EpochRevoked on GET, Range & HEAD!
+        assert!(keyring.revoke_epoch(epoch1_id));
+        assert!(keyring.is_revoked(&epoch1_id));
+        // Monotonic revocation: re-inserting revoked epoch must be rejected
+        assert!(!keyring.insert_epoch(EpochKek::generate_shared(epoch1_id)));
+
+        let err_get = store.get(&p1).await.unwrap_err();
+        let err_range = store.get_range(&p1, 0..16).await.unwrap_err();
+        let err_head = store.head(&p1).await.unwrap_err();
+        for err in [err_get, err_range, err_head] {
+            match err {
+                object_store::Error::Generic { source, .. } => {
+                    assert!(
+                        matches!(
+                            source.downcast_ref::<PqcStoreError>(),
+                            Some(PqcStoreError::EpochRevoked { key_epoch_id }) if *key_epoch_id == epoch1_id
+                        ),
+                        "expected EpochRevoked, got {source}"
+                    );
+                }
+                other => panic!("expected Generic(EpochRevoked), got {other}"),
+            }
+        }
+
+        // Epoch 2 remains unaffected and fully readable
+        assert_eq!(
+            store.get_range(&p2, 0..32).await.unwrap().as_ref(),
+            &data2[0..32]
+        );
+    }
+
+    #[cfg(feature = "s3-gateway")]
+    #[tokio::test]
+    async fn s3_gateway_returns_410_gone_on_revoked_epoch() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let kp = MlKem1024Keypair::generate(&mut OsRng).unwrap();
+        let epoch_id = [0x88; 32];
+        let epoch = EpochKek::generate_shared(epoch_id);
+        let keyring = Arc::new(InMemoryEpochKeyRing::with_epochs([epoch.clone()]));
+        let inner: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let cfg = PqcStoreConfig::for_profile(StoreProfile::StreamingHighThroughput, epoch_id);
+        let store = Arc::new(
+            PqcObjectStore::new(inner, kp, cfg)
+                .unwrap()
+                .with_epoch_kek(epoch)
+                .with_epoch_resolver(Arc::clone(&keyring) as Arc<dyn EpochKeyResolver>),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, s3_router(store)).await.unwrap();
+        });
+
+        async fn send_http(addr: std::net::SocketAddr, req: &str) -> String {
+            let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+            s.write_all(req.as_bytes()).await.unwrap();
+            s.flush().await.unwrap();
+            let mut resp = String::new();
+            s.read_to_string(&mut resp).await.unwrap();
+            resp
+        }
+
+        let body = "zero-copy-shared-qobj-v2-payload";
+        let put_req = format!(
+            "PUT /share/table/part-0.parquet HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        assert!(send_http(addr, &put_req).await.starts_with("HTTP/1.1 200"));
+
+        // Warm read succeeds (200 & 206)
+        let get_req = "GET /share/table/part-0.parquet HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+        let r_ok = send_http(addr, get_req).await;
+        assert!(r_ok.starts_with("HTTP/1.1 200"), "expected 200: {r_ok}");
+        assert!(r_ok.ends_with(body));
+
+        let range_req = "GET /share/table/part-0.parquet HTTP/1.1\r\nHost: localhost\r\nRange: bytes=0-8\r\nConnection: close\r\n\r\n";
+        let r_206 = send_http(addr, range_req).await;
+        assert!(r_206.starts_with("HTTP/1.1 206"), "expected 206: {r_206}");
+        assert!(r_206.ends_with("zero-copy"));
+
+        // Revoke epoch -> immediate HTTP 410 Gone on full GET, Range GET, and HEAD
+        keyring.revoke_epoch(epoch_id);
+        let r_410_get = send_http(addr, get_req).await;
+        assert!(
+            r_410_get.starts_with("HTTP/1.1 410"),
+            "expected 410 Gone on GET: {r_410_get}"
+        );
+        let r_410_range = send_http(addr, range_req).await;
+        assert!(
+            r_410_range.starts_with("HTTP/1.1 410"),
+            "expected 410 Gone on Range GET: {r_410_range}"
+        );
+        let head_req = "HEAD /share/table/part-0.parquet HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+        let r_410_head = send_http(addr, head_req).await;
+        assert!(
+            r_410_head.starts_with("HTTP/1.1 410"),
+            "expected 410 Gone on HEAD: {r_410_head}"
+        );
+
+        server.abort();
+    }
+
+    #[cfg(feature = "s3-gateway")]
+    #[tokio::test]
+    async fn s3_gateway_recipient_scoped_zero_copy_decrypt_and_selective_410_revocation() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let inner = Arc::new(InMemory::new());
+        let epoch = EpochKek::generate_shared([0x55u8; 32]);
+        let epoch_id = epoch.key_epoch_id;
+
+        let owner_kp = MlKem1024Keypair::generate(&mut rand::rngs::OsRng).unwrap();
+        let alice_kp = MlKem1024Keypair::generate(&mut rand::rngs::OsRng).unwrap();
+        let bob_kp = MlKem1024Keypair::generate(&mut rand::rngs::OsRng).unwrap();
+        let wrapped = epoch
+            .wrap_for_recipients(
+                &[
+                    ("did:rq:alice", &alice_kp.public_key()),
+                    ("did:rq:bob", &bob_kp.public_key()),
+                ],
+                b"share-envelope-aad",
+            )
+            .unwrap();
+        let alice_ek =
+            EpochKek::unwrap_from_recipients(&alice_kp, &wrapped, b"share-envelope-aad").unwrap();
+        let bob_ek =
+            EpochKek::unwrap_from_recipients(&bob_kp, &wrapped, b"share-envelope-aad").unwrap();
+
+        let keyring = Arc::new(InMemoryEpochKeyRing::new());
+        assert!(keyring.insert_recipient_epoch("did:rq:alice", alice_ek));
+        assert!(keyring.insert_recipient_epoch("did:rq:bob", bob_ek));
+
+        let store = Arc::new(
+            PqcObjectStore::new(
+                inner,
+                owner_kp,
+                PqcStoreConfig::for_profile(StoreProfile::DataLake, epoch_id),
+            )
+            .unwrap()
+            .with_epoch_kek(epoch)
+            .with_epoch_resolver(keyring.clone()),
+        );
+
+        let app = crate::s3_gateway::s3_router(store);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        async fn send_http(addr: std::net::SocketAddr, req: &str) -> String {
+            let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+            stream.write_all(req.as_bytes()).await.unwrap();
+            let mut buf = Vec::new();
+            stream.read_to_end(&mut buf).await.unwrap();
+            String::from_utf8_lossy(&buf).into_owned()
+        }
+
+        let body = "multi-recipient-zero-copy-parquet-bytes";
+        let put_req = format!(
+            "PUT /share/claims/part-0.parquet HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let r_put = send_http(addr, &put_req).await;
+        assert!(r_put.starts_with("HTTP/1.1 200"), "PUT failed: {r_put}");
+
+        // Both Alice and Bob decrypt the exact same zero-copy QOBJ v2 object.
+        let alice_get = "GET /share/claims/part-0.parquet HTTP/1.1\r\nHost: localhost\r\nx-pqc-recipient-id: did:rq:alice\r\nConnection: close\r\n\r\n";
+        let bob_get = "GET /share/claims/part-0.parquet HTTP/1.1\r\nHost: localhost\r\nx-pqc-recipient-id: did:rq:bob\r\nConnection: close\r\n\r\n";
+        let eve_get = "GET /share/claims/part-0.parquet HTTP/1.1\r\nHost: localhost\r\nx-pqc-recipient-id: did:rq:eve\r\nConnection: close\r\n\r\n";
+
+        let r_alice = send_http(addr, alice_get).await;
+        assert!(r_alice.starts_with("HTTP/1.1 200") && r_alice.ends_with(body));
+        let r_bob = send_http(addr, bob_get).await;
+        assert!(r_bob.starts_with("HTTP/1.1 200") && r_bob.ends_with(body));
+        let r_eve = send_http(addr, eve_get).await;
+        assert!(
+            r_eve.starts_with("HTTP/1.1 403"),
+            "expected 403 for Eve: {r_eve}"
+        );
+
+        // Revoke ONLY Alice -> Alice gets immediate HTTP 410 Gone, while Bob keeps reading 200 OK!
+        assert!(keyring.revoke_recipient_epoch("did:rq:alice", epoch_id));
+        let r_alice_revoked = send_http(addr, alice_get).await;
+        assert!(
+            r_alice_revoked.starts_with("HTTP/1.1 410"),
+            "expected 410 Gone for revoked Alice: {r_alice_revoked}"
+        );
+        let r_bob_still_ok = send_http(addr, bob_get).await;
+        assert!(
+            r_bob_still_ok.starts_with("HTTP/1.1 200") && r_bob_still_ok.ends_with(body),
+            "Bob must remain unaffected when Alice is revoked: {r_bob_still_ok}"
         );
 
         server.abort();

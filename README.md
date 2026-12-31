@@ -11,6 +11,15 @@ Pure Post-Quantum, privacy-preserving object storage container (`QOBJ v1 / v2`) 
 | [`pqc-qobj`](crates/pqc-qobj/Cargo.toml) | `QOBJ v1 / v2` random-access, parallel (`rayon`), streaming block-encrypted container (`ML-KEM-1024`, `EpochKek` 192 B compact header, `KMAC256`, `XChaCha20-Poly1305` / HW `AES-256-GCM`, LZ4, coarse DP size tiers, and `pqc-privacy` RS self-healing). |
 | [`pqc-object-store`](crates/pqc-object-store/Cargo.toml) | Drop-in `object_store::ObjectStore` decorator with true $O(\text{BlockSize})$ streaming `MultipartUpload`, 1-RTT coalesced full reads, $O(1)$ range reads, atomic `PutMode::Create` fencing, and an Axum S3-equivalent HTTP/2 gateway (`s3-gateway` feature). |
 
+## 0.2.7
+
+- `pqc-qobj`: `QobjChunkBatchVerifier` and the CPU reference verifier check batches of `AES-256-GCM` + `SHA3-512` chunks in parallel. `verify_qobj_v2_frames_batch` does the same for whole serialized `QOBJ v2` objects.
+- `pqc-object-store` (in this repository, not yet on crates.io): `EpochKeyResolver` and `InMemoryEpochKeyRing` let one store read objects sealed under several epochs. Reads of a revoked epoch fail with `EpochRevoked` (HTTP 410 from the gateway). Keys can also be granted and revoked per recipient.
+
+## 0.2.6
+
+- `pqc-qobj`: `EpochKek::wrap_for_recipients` and `unwrap_from_recipients` wrap one epoch key to several `ML-KEM-1024` recipients.
+
 ## 0.2.5
 
 Patch release for folder tools. Published `0.2.4` stays unchanged.

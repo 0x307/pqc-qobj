@@ -11,6 +11,7 @@
 //! - `SHA3-256` / `SHA3-512` (FIPS 202)
 //! - `pqc-privacy::erasure` object/stripe-level GF(2^8) Reed-Solomon self-healing
 
+pub mod batch_verify;
 pub mod codec;
 pub mod crypto;
 pub mod erasure;
@@ -18,6 +19,11 @@ pub mod erasure;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+pub use batch_verify::{
+    ChunkBatchVerdict, CpuQobjChunkBatchVerifier, QobjChunkBatchVerifier,
+    QobjContainerBatchVerdict, QobjContainerFrameInput, VerifiedAes256GcmChunk,
+    verify_chunks_batch_cpu, verify_qobj_v2_frames_batch,
+};
 pub use codec::{
     FLAG_CHAIN_LEDGER, FLAG_CIPHER_AES256GCM, FLAG_COMPRESSED_LZ4, FLAG_DP_BUCKET_PAD,
     FLAG_EPOCH_KEK, FLAG_STREAMING_TRAILER, FLAG_TENANT_SCOPE, FLAG_TREE_SHA3,
