@@ -14,7 +14,7 @@ Pure Post-Quantum, privacy-preserving object storage container (`QOBJ v1 / v2`) 
 ## 0.2.7
 
 - `pqc-qobj`: `QobjChunkBatchVerifier` and the CPU reference verifier check batches of `AES-256-GCM` + `SHA3-512` chunks in parallel. `verify_qobj_v2_frames_batch` does the same for whole serialized `QOBJ v2` objects.
-- `pqc-object-store`: `EpochKeyResolver` and `InMemoryEpochKeyRing` let one store read objects sealed under several epochs. Reads of a revoked epoch fail with `EpochRevoked` (HTTP 410 from the gateway). Keys can also be granted and revoked per recipient.
+- `pqc-object-store` (in this repository, not yet on crates.io): `EpochKeyResolver` and `InMemoryEpochKeyRing` let one store read objects sealed under several epochs. Reads of a revoked epoch fail with `EpochRevoked` (HTTP 410 from the gateway). Keys can also be granted and revoked per recipient.
 
 ## 0.2.6
 
