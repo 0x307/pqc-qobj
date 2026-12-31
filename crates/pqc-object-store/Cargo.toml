@@ -15,7 +15,7 @@ description = "Pure Post-Quantum object_store::ObjectStore decorator & S3-equiva
 
 [features]
 default = ["s3-gateway"]
-s3-gateway = ["dep:axum", "dep:http"]
+s3-gateway = ["dep:axum", "dep:http", "dep:pqc-sig"]
 
 [dependencies]
 async-trait.workspace = true
@@ -31,6 +31,7 @@ parking_lot.workspace = true
 pqc-certs.workspace = true
 pqc-kem.workspace = true
 pqc-qobj.workspace = true
+pqc-sig = { workspace = true, optional = true }
 rand.workspace = true
 serde.workspace = true
 thiserror.workspace = true

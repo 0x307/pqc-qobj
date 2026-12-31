@@ -45,7 +45,10 @@ use zeroize::Zeroizing;
 
 pub use cache::{CachedQobjHeader, EncryptedBlockCache, ZeroizingHeaderCache};
 #[cfg(feature = "s3-gateway")]
-pub use s3_gateway::s3_router;
+pub use s3_gateway::{
+    AuthenticatedCaller, PqcSignatureAuth, S3AuthRequest, S3GatewayAuth, s3_router,
+    s3_router_with_auth,
+};
 
 #[derive(Debug, Error)]
 pub enum PqcStoreError {
@@ -373,8 +376,12 @@ impl PqcObjectStore {
         self
     }
 
-    /// Install a pluggable multi-epoch / multi-recipient [`EpochKeyResolver`] for reading
-    /// objects across historical rotated epochs and zero-copy shares with instant revocation.
+    /// Install a pluggable multi-epoch / multi-recipient [`EpochKeyResolver`] for reading and
+    /// authorizing writes across active, historical, and zero-copy shared epochs.
+    ///
+    /// When installed, the resolver is the sole authoritative source of epoch liveness for **both**
+    /// reads and writes (including the active write [`EpochKek`]): revoking an epoch or calling
+    /// [`InMemoryEpochKeyRing::clear_all`] immediately blocks reads and writes under that epoch.
     pub fn with_epoch_resolver(self, resolver: Arc<dyn EpochKeyResolver>) -> Self {
         *self.epoch_resolver.write() = Some(resolver);
         self
@@ -419,13 +426,52 @@ impl PqcObjectStore {
         self.kem_keypair.read().is_none()
     }
 
+    /// Validate that the active write [`EpochKek`] (if configured) is still live in the
+    /// authoritative [`EpochKeyResolver`]. Fails closed with [`PqcStoreError::EpochRevoked`] or
+    /// [`PqcStoreError::EpochKeyMissing`] so writes can never seal unreadable ciphertext under a
+    /// revoked or cleared active key.
+    fn resolve_active_epoch_for_write(
+        &self,
+        location: &Path,
+    ) -> object_store::Result<Option<EpochKek>> {
+        let active_opt = self.epoch_kek.read().clone();
+        let Some(active) = active_opt else {
+            return Ok(None);
+        };
+        if let Some(resolver) = self.epoch_resolver.read().as_ref().cloned() {
+            match resolver.resolve_epoch(&active.key_epoch_id, location.as_ref()) {
+                EpochKeyLookup::Found(ek) => Ok(Some(*ek)),
+                EpochKeyLookup::Revoked => {
+                    self.header_cache.invalidate_path_prefix(location.as_ref());
+                    Err(to_os_err(
+                        "PqcObjectStore",
+                        PqcStoreError::EpochRevoked {
+                            key_epoch_id: active.key_epoch_id,
+                        },
+                    ))
+                }
+                EpochKeyLookup::NotFound => {
+                    self.header_cache.invalidate_path_prefix(location.as_ref());
+                    Err(to_os_err(
+                        "PqcObjectStore",
+                        PqcStoreError::EpochKeyMissing {
+                            key_epoch_id: active.key_epoch_id,
+                        },
+                    ))
+                }
+            }
+        } else {
+            Ok(Some(active))
+        }
+    }
+
     fn seal_for_path(
         &self,
         location: &Path,
         plaintext: &[u8],
     ) -> object_store::Result<(QobjHeader, Vec<u8>)> {
-        if let Some(ref ek) = *self.epoch_kek.read() {
-            return seal_bytes_with_epoch(ek, location.as_ref(), plaintext, &self.config.qobj)
+        if let Some(ek) = self.resolve_active_epoch_for_write(location)? {
+            return seal_bytes_with_epoch(&ek, location.as_ref(), plaintext, &self.config.qobj)
                 .map_err(|e| to_os_err("PqcObjectStore", e));
         }
         let guard = self.kem_keypair.read();
@@ -462,12 +508,9 @@ impl PqcObjectStore {
                     ));
                 }
                 EpochKeyLookup::NotFound => {
-                    if recipient_id.is_none()
-                        && let Some(ref active) = *self.epoch_kek.read()
-                        && active.key_epoch_id == *key_epoch_id
-                    {
-                        return Ok(active.clone());
-                    }
+                    // Resolver is authoritative: NEVER fall back to `self.epoch_kek` on NotFound,
+                    // otherwise `InMemoryEpochKeyRing::clear_all()` would still allow reads under
+                    // the active write key.
                     if recipient_id.is_none() {
                         self.header_cache.invalidate_path_prefix(location.as_ref());
                     }
@@ -492,6 +535,14 @@ impl PqcObjectStore {
         let ek = ek_guard
             .as_ref()
             .ok_or_else(|| to_os_err("PqcObjectStore", PqcStoreError::VaultLocked))?;
+        if ek.key_epoch_id != *key_epoch_id {
+            return Err(to_os_err(
+                "PqcObjectStore",
+                PqcStoreError::EpochKeyMissing {
+                    key_epoch_id: *key_epoch_id,
+                },
+            ));
+        }
         Ok(ek.clone())
     }
 
@@ -508,9 +559,19 @@ impl PqcObjectStore {
             // Re-validate epoch & recipient liveness on every cache hit so revoked/shredded
             // epochs or revoked recipients NEVER serve bytes from a warm FDEK cache entry.
             self.resolve_epoch_for_read(&cached.header.key_epoch_id, location, recipient_id)?;
-        } else if self.kem_keypair.read().is_none() {
-            self.header_cache.invalidate_path_prefix(location.as_ref());
-            return Err(to_os_err("PqcObjectStore", PqcStoreError::VaultLocked));
+        } else {
+            if recipient_id.is_some() {
+                return Err(to_os_err(
+                    "PqcObjectStore",
+                    PqcStoreError::EpochKeyMissing {
+                        key_epoch_id: cached.header.key_epoch_id,
+                    },
+                ));
+            }
+            if self.kem_keypair.read().is_none() {
+                self.header_cache.invalidate_path_prefix(location.as_ref());
+                return Err(to_os_err("PqcObjectStore", PqcStoreError::VaultLocked));
+            }
         }
         Ok(Some(cached))
     }
@@ -527,6 +588,14 @@ impl PqcObjectStore {
                 .verify_and_unlock_with_epoch(&ek, location.as_ref())
                 .map_err(|e| to_os_err("PqcObjectStore", e))
         } else {
+            if recipient_id.is_some() {
+                return Err(to_os_err(
+                    "PqcObjectStore",
+                    PqcStoreError::EpochKeyMissing {
+                        key_epoch_id: header.key_epoch_id,
+                    },
+                ));
+            }
             let guard = self.kem_keypair.read();
             let kp = guard
                 .as_ref()
@@ -782,6 +851,8 @@ struct QobjMultipartUpload {
     inner_upload: Box<dyn MultipartUpload>,
     writer: Option<QobjStreamWriter>,
     header_cache: Arc<ZeroizingHeaderCache>,
+    epoch_resolver: Arc<RwLock<Option<Arc<dyn EpochKeyResolver>>>>,
+    write_epoch_id: Option<[u8; 32]>,
     location: Path,
 }
 
@@ -828,6 +899,34 @@ impl MultipartUpload for QobjMultipartUpload {
                 QobjError::InvalidInput("multipart upload already completed or aborted".into()),
             )
         })?;
+        // Re-verify epoch liveness before committing so a mid-upload revocation/clear_all never
+        // publishes unreadable ciphertext.
+        if let Some(key_epoch_id) = self.write_epoch_id {
+            let resolver = self.epoch_resolver.read().as_ref().cloned();
+            if let Some(resolver) = resolver {
+                match resolver.resolve_epoch(&key_epoch_id, self.location.as_ref()) {
+                    EpochKeyLookup::Found(_) => {}
+                    EpochKeyLookup::Revoked => {
+                        let _ = self.inner_upload.abort().await;
+                        self.header_cache
+                            .invalidate_path_prefix(self.location.as_ref());
+                        return Err(to_os_err(
+                            "PqcObjectStore",
+                            PqcStoreError::EpochRevoked { key_epoch_id },
+                        ));
+                    }
+                    EpochKeyLookup::NotFound => {
+                        let _ = self.inner_upload.abort().await;
+                        self.header_cache
+                            .invalidate_path_prefix(self.location.as_ref());
+                        return Err(to_os_err(
+                            "PqcObjectStore",
+                            PqcStoreError::EpochKeyMissing { key_epoch_id },
+                        ));
+                    }
+                }
+            }
+        }
         let (_final_hdr, tail_bytes) = writer
             .finish()
             .map_err(|e| to_os_err("PqcObjectStore", e))?;
@@ -874,23 +973,29 @@ impl ObjectStore for PqcObjectStore {
         location: &Path,
         opts: PutMultipartOptions,
     ) -> object_store::Result<Box<dyn MultipartUpload>> {
-        let writer = if let Some(ref ek) = *self.epoch_kek.read() {
-            QobjStreamWriter::new_with_epoch(ek, location.as_ref(), &self.config.qobj)
-                .map_err(|e| to_os_err("PqcObjectStore", e))?
-        } else {
-            let guard = self.kem_keypair.read();
-            let kp = guard
-                .as_ref()
-                .ok_or_else(|| to_os_err("PqcObjectStore", PqcStoreError::VaultLocked))?;
-            let pk = kp.public_key();
-            QobjStreamWriter::new_with_pk(&pk, location.as_ref(), &self.config.qobj)
-                .map_err(|e| to_os_err("PqcObjectStore", e))?
-        };
+        let (writer, write_epoch_id) =
+            if let Some(ek) = self.resolve_active_epoch_for_write(location)? {
+                let id = ek.key_epoch_id;
+                let w = QobjStreamWriter::new_with_epoch(&ek, location.as_ref(), &self.config.qobj)
+                    .map_err(|e| to_os_err("PqcObjectStore", e))?;
+                (w, Some(id))
+            } else {
+                let guard = self.kem_keypair.read();
+                let kp = guard
+                    .as_ref()
+                    .ok_or_else(|| to_os_err("PqcObjectStore", PqcStoreError::VaultLocked))?;
+                let pk = kp.public_key();
+                let w = QobjStreamWriter::new_with_pk(&pk, location.as_ref(), &self.config.qobj)
+                    .map_err(|e| to_os_err("PqcObjectStore", e))?;
+                (w, None)
+            };
         let inner_upload = self.inner.put_multipart_opts(location, opts).await?;
         Ok(Box::new(QobjMultipartUpload {
             inner_upload,
             writer: Some(writer),
             header_cache: Arc::clone(&self.header_cache),
+            epoch_resolver: Arc::clone(&self.epoch_resolver),
+            write_epoch_id,
             location: location.clone(),
         }))
     }
@@ -1383,43 +1488,240 @@ mod tests {
             "expected 410 Gone on HEAD: {r_410_head}"
         );
 
+        // Also verify S3 PUT under a revoked active key fails closed with 410 Gone
+        let put_revoked = format!(
+            "PUT /share/table/part-1.parquet HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let r_410_put = send_http(addr, &put_revoked).await;
+        assert!(
+            r_410_put.starts_with("HTTP/1.1 410"),
+            "expected 410 Gone on PUT under revoked active key: {r_410_put}"
+        );
+
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn clear_all_blocks_reads_and_writes_under_active_key() {
+        let kp = MlKem1024Keypair::generate(&mut OsRng).unwrap();
+        let epoch_id = [0x66; 32];
+        let epoch = EpochKek::generate_shared(epoch_id);
+        let keyring = Arc::new(InMemoryEpochKeyRing::with_epochs([epoch.clone()]));
+        let inner: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let cfg = PqcStoreConfig::for_profile(StoreProfile::StreamingHighThroughput, epoch_id);
+        let store = PqcObjectStore::new(inner, kp, cfg)
+            .unwrap()
+            .with_epoch_kek(epoch)
+            .with_epoch_resolver(Arc::clone(&keyring) as Arc<dyn EpochKeyResolver>);
+
+        let p = Path::from("tenant/active.parquet");
+        let data = b"active-epoch-secret-payload".to_vec();
+        store
+            .put(&p, PutPayload::from_bytes(Bytes::from(data.clone())))
+            .await
+            .unwrap();
+
+        // Warm cache read succeeds before clear_all
+        assert_eq!(
+            store.get(&p).await.unwrap().bytes().await.unwrap().as_ref(),
+            data.as_slice()
+        );
+        assert_eq!(store.get_range(&p, 0..6).await.unwrap().as_ref(), b"active");
+
+        // Cryptographic tenant shred via clear_all() MUST immediately block reads & writes
+        // under the active key (both warm cache and cold reads!).
+        keyring.clear_all();
+
+        let assert_missing = |err: object_store::Error, op: &str| match err {
+            object_store::Error::Generic { source, .. } => {
+                assert!(
+                    matches!(
+                        source.downcast_ref::<PqcStoreError>(),
+                        Some(PqcStoreError::EpochKeyMissing { key_epoch_id }) if *key_epoch_id == epoch_id
+                    ),
+                    "expected EpochKeyMissing on {op}, got {source}"
+                );
+            }
+            other => panic!("expected Generic(EpochKeyMissing) on {op}, got {other}"),
+        };
+
+        assert_missing(store.get(&p).await.unwrap_err(), "get");
+        assert_missing(store.get_range(&p, 0..6).await.unwrap_err(), "get_range");
+        assert_missing(
+            store.get_ranges(&p, &[0..6, 7..12]).await.unwrap_err(),
+            "get_ranges",
+        );
+        assert_missing(store.head(&p).await.unwrap_err(), "head");
+        assert_missing(
+            store
+                .put(
+                    &Path::from("tenant/new_after_clear.parquet"),
+                    PutPayload::from_static(b"must-fail"),
+                )
+                .await
+                .unwrap_err(),
+            "put",
+        );
+        assert_missing(
+            store
+                .put_multipart_opts(
+                    &Path::from("tenant/mp_after_clear.parquet"),
+                    PutMultipartOptions::default(),
+                )
+                .await
+                .unwrap_err(),
+            "put_multipart_opts",
+        );
+    }
+
+    #[tokio::test]
+    async fn revoked_active_key_rejects_put_multipart_and_midstream_complete() {
+        let kp = MlKem1024Keypair::generate(&mut OsRng).unwrap();
+        let epoch1_id = [0x71; 32];
+        let epoch2_id = [0x72; 32];
+        let epoch1 = EpochKek::generate_shared(epoch1_id);
+        let epoch2 = EpochKek::generate_shared(epoch2_id);
+        let keyring = Arc::new(InMemoryEpochKeyRing::with_epochs([epoch1.clone()]));
+        let inner: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let cfg = PqcStoreConfig::for_profile(StoreProfile::StreamingHighThroughput, epoch1_id);
+        let store = PqcObjectStore::new(Arc::clone(&inner), kp, cfg)
+            .unwrap()
+            .with_epoch_kek(epoch1)
+            .with_epoch_resolver(Arc::clone(&keyring) as Arc<dyn EpochKeyResolver>);
+
+        // Start a multipart upload BEFORE revoking epoch1
+        let inflight_path = Path::from("tenant/inflight.bin");
+        let mut inflight = store
+            .put_multipart_opts(&inflight_path, PutMultipartOptions::default())
+            .await
+            .unwrap();
+        inflight
+            .put_part(PutPayload::from_static(b"partial-chunk-before-revoke"))
+            .await
+            .unwrap();
+
+        // Revoke the active write epoch
+        assert!(keyring.revoke_epoch(epoch1_id));
+
+        let assert_revoked = |err: object_store::Error, op: &str| match err {
+            object_store::Error::Generic { source, .. } => {
+                assert!(
+                    matches!(
+                        source.downcast_ref::<PqcStoreError>(),
+                        Some(PqcStoreError::EpochRevoked { key_epoch_id }) if *key_epoch_id == epoch1_id
+                    ),
+                    "expected EpochRevoked on {op}, got {source}"
+                );
+            }
+            other => panic!("expected Generic(EpochRevoked) on {op}, got {other}"),
+        };
+
+        // 1. Direct put fails closed and writes NOTHING to inner store
+        let blocked_path = Path::from("tenant/unreadable.bin");
+        assert_revoked(
+            store
+                .put(&blocked_path, PutPayload::from_static(b"do-not-seal"))
+                .await
+                .unwrap_err(),
+            "put",
+        );
+        assert!(inner.head(&blocked_path).await.is_err());
+
+        // 2. Starting a new multipart upload fails closed
+        assert_revoked(
+            store
+                .put_multipart_opts(
+                    &Path::from("tenant/new_mp.bin"),
+                    PutMultipartOptions::default(),
+                )
+                .await
+                .unwrap_err(),
+            "put_multipart_opts",
+        );
+
+        // 3. Completing the in-flight multipart upload fails closed and aborts inner upload
+        assert_revoked(inflight.complete().await.unwrap_err(), "multipart complete");
+        assert!(inner.head(&inflight_path).await.is_err());
+
+        // 4. Rotating to a live epoch2 restores writable + readable puts cleanly
+        assert!(keyring.insert_epoch(epoch2.clone()));
+        store.set_epoch_kek(Some(epoch2));
+        let ok_path = Path::from("tenant/epoch2_ok.bin");
+        store
+            .put(&ok_path, PutPayload::from_static(b"readable-under-epoch2"))
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .get(&ok_path)
+                .await
+                .unwrap()
+                .bytes()
+                .await
+                .unwrap()
+                .as_ref(),
+            b"readable-under-epoch2"
+        );
     }
 
     #[cfg(feature = "s3-gateway")]
     #[tokio::test]
-    async fn s3_gateway_recipient_scoped_zero_copy_decrypt_and_selective_410_revocation() {
+    async fn s3_gateway_authenticated_recipient_zero_copy_decrypt_blocks_header_drop_and_spoofing()
+    {
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        use http::Method;
+        use pqc_sig::fips204::{MlDsa65Keypair, MlDsa87Keypair};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        use crate::s3_gateway::{
+            PqcSignatureAuth, s3_router_with_auth, sign_s3_request_ml_dsa_65,
+            sign_s3_request_ml_dsa_87,
+        };
 
         let inner = Arc::new(InMemory::new());
         let epoch = EpochKek::generate_shared([0x55u8; 32]);
         let epoch_id = epoch.key_epoch_id;
 
-        let owner_kp = MlKem1024Keypair::generate(&mut rand::rngs::OsRng).unwrap();
-        let alice_kp = MlKem1024Keypair::generate(&mut rand::rngs::OsRng).unwrap();
-        let bob_kp = MlKem1024Keypair::generate(&mut rand::rngs::OsRng).unwrap();
+        let owner_kem = MlKem1024Keypair::generate(&mut rand::rngs::OsRng).unwrap();
+        let alice_kem = MlKem1024Keypair::generate(&mut rand::rngs::OsRng).unwrap();
+        let bob_kem = MlKem1024Keypair::generate(&mut rand::rngs::OsRng).unwrap();
         let wrapped = epoch
             .wrap_for_recipients(
                 &[
-                    ("did:rq:alice", &alice_kp.public_key()),
-                    ("did:rq:bob", &bob_kp.public_key()),
+                    ("did:rq:alice", &alice_kem.public_key()),
+                    ("did:rq:bob", &bob_kem.public_key()),
                 ],
                 b"share-envelope-aad",
             )
             .unwrap();
         let alice_ek =
-            EpochKek::unwrap_from_recipients(&alice_kp, &wrapped, b"share-envelope-aad").unwrap();
+            EpochKek::unwrap_from_recipients(&alice_kem, &wrapped, b"share-envelope-aad").unwrap();
         let bob_ek =
-            EpochKek::unwrap_from_recipients(&bob_kp, &wrapped, b"share-envelope-aad").unwrap();
+            EpochKek::unwrap_from_recipients(&bob_kem, &wrapped, b"share-envelope-aad").unwrap();
 
-        let keyring = Arc::new(InMemoryEpochKeyRing::new());
+        let keyring = Arc::new(InMemoryEpochKeyRing::with_epochs([epoch.clone()]));
         assert!(keyring.insert_recipient_epoch("did:rq:alice", alice_ek));
         assert!(keyring.insert_recipient_epoch("did:rq:bob", bob_ek));
+
+        // Cryptographic ML-DSA-65/87 identities for owner & recipients
+        let owner_sig = MlDsa87Keypair::generate(&mut rand::rngs::OsRng).unwrap();
+        let alice_sig = MlDsa65Keypair::generate(&mut rand::rngs::OsRng).unwrap();
+        let bob_sig = MlDsa87Keypair::generate(&mut rand::rngs::OsRng).unwrap();
+        let eve_sig = MlDsa65Keypair::generate(&mut rand::rngs::OsRng).unwrap();
+
+        let auth = Arc::new(PqcSignatureAuth::new(300));
+        assert!(auth.register_owner("did:rq:owner", owner_sig.public_key()));
+        assert!(auth.register_recipient("did:rq:alice", alice_sig.public_key()));
+        assert!(auth.register_recipient("did:rq:bob", bob_sig.public_key()));
+        assert!(auth.register_recipient("did:rq:eve", eve_sig.public_key()));
 
         let store = Arc::new(
             PqcObjectStore::new(
                 inner,
-                owner_kp,
+                owner_kem,
                 PqcStoreConfig::for_profile(StoreProfile::DataLake, epoch_id),
             )
             .unwrap()
@@ -1427,7 +1729,7 @@ mod tests {
             .with_epoch_resolver(keyring.clone()),
         );
 
-        let app = crate::s3_gateway::s3_router(store);
+        let app = s3_router_with_auth(store, auth);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
@@ -1442,38 +1744,193 @@ mod tests {
             String::from_utf8_lossy(&buf).into_owned()
         }
 
+        fn build_req(
+            method: &str,
+            path: &str,
+            extra_headers: &[(&str, String)],
+            body: &str,
+        ) -> String {
+            let mut req = format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\n");
+            for (k, v) in extra_headers {
+                req.push_str(&format!("{k}: {v}\r\n"));
+            }
+            if !body.is_empty() {
+                req.push_str(&format!("Content-Length: {}\r\n", body.len()));
+            }
+            req.push_str("Connection: close\r\n\r\n");
+            req.push_str(body);
+            req
+        }
+
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+
+        // Owner uploads the zero-copy QOBJ v2 object with a verified ML-DSA-87 signature
         let body = "multi-recipient-zero-copy-parquet-bytes";
-        let put_req = format!(
-            "PUT /share/claims/part-0.parquet HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-            body.len(),
-            body
-        );
-        let r_put = send_http(addr, &put_req).await;
+        let owner_put_hdrs = sign_s3_request_ml_dsa_87(
+            &owner_sig,
+            &Method::PUT,
+            "share",
+            Some("claims/part-0.parquet"),
+            "did:rq:owner",
+            now,
+            None,
+        )
+        .unwrap();
+        let r_put = send_http(
+            addr,
+            &build_req("PUT", "/share/claims/part-0.parquet", &owner_put_hdrs, body),
+        )
+        .await;
         assert!(r_put.starts_with("HTTP/1.1 200"), "PUT failed: {r_put}");
 
-        // Both Alice and Bob decrypt the exact same zero-copy QOBJ v2 object.
-        let alice_get = "GET /share/claims/part-0.parquet HTTP/1.1\r\nHost: localhost\r\nx-pqc-recipient-id: did:rq:alice\r\nConnection: close\r\n\r\n";
-        let bob_get = "GET /share/claims/part-0.parquet HTTP/1.1\r\nHost: localhost\r\nx-pqc-recipient-id: did:rq:bob\r\nConnection: close\r\n\r\n";
-        let eve_get = "GET /share/claims/part-0.parquet HTTP/1.1\r\nHost: localhost\r\nx-pqc-recipient-id: did:rq:eve\r\nConnection: close\r\n\r\n";
-
-        let r_alice = send_http(addr, alice_get).await;
-        assert!(r_alice.starts_with("HTTP/1.1 200") && r_alice.ends_with(body));
-        let r_bob = send_http(addr, bob_get).await;
-        assert!(r_bob.starts_with("HTTP/1.1 200") && r_bob.ends_with(body));
-        let r_eve = send_http(addr, eve_get).await;
+        // Recipients cannot PUT, DELETE, or LIST even with valid signatures (403 Forbidden)
+        let bob_put_hdrs = sign_s3_request_ml_dsa_87(
+            &bob_sig,
+            &Method::PUT,
+            "share",
+            Some("claims/part-0.parquet"),
+            "did:rq:bob",
+            now,
+            None,
+        )
+        .unwrap();
+        let r_bob_put = send_http(
+            addr,
+            &build_req("PUT", "/share/claims/part-0.parquet", &bob_put_hdrs, "evil"),
+        )
+        .await;
         assert!(
-            r_eve.starts_with("HTTP/1.1 403"),
-            "expected 403 for Eve: {r_eve}"
+            r_bob_put.starts_with("HTTP/1.1 403"),
+            "Recipient PUT must be 403: {r_bob_put}"
         );
 
-        // Revoke ONLY Alice -> Alice gets immediate HTTP 410 Gone, while Bob keeps reading 200 OK!
+        // Both Alice and Bob authenticate and decrypt the exact same zero-copy QOBJ v2 object.
+        let alice_hdrs = sign_s3_request_ml_dsa_65(
+            &alice_sig,
+            &Method::GET,
+            "share",
+            Some("claims/part-0.parquet"),
+            "did:rq:alice",
+            now,
+            None,
+        )
+        .unwrap();
+        let bob_hdrs = sign_s3_request_ml_dsa_87(
+            &bob_sig,
+            &Method::GET,
+            "share",
+            Some("claims/part-0.parquet"),
+            "did:rq:bob",
+            now,
+            None,
+        )
+        .unwrap();
+        let eve_hdrs = sign_s3_request_ml_dsa_65(
+            &eve_sig,
+            &Method::GET,
+            "share",
+            Some("claims/part-0.parquet"),
+            "did:rq:eve",
+            now,
+            None,
+        )
+        .unwrap();
+
+        let alice_get = build_req("GET", "/share/claims/part-0.parquet", &alice_hdrs, "");
+        let bob_get = build_req("GET", "/share/claims/part-0.parquet", &bob_hdrs, "");
+        let eve_get = build_req("GET", "/share/claims/part-0.parquet", &eve_hdrs, "");
+
+        let r_alice = send_http(addr, &alice_get).await;
+        assert!(r_alice.starts_with("HTTP/1.1 200") && r_alice.ends_with(body));
+        let r_bob = send_http(addr, &bob_get).await;
+        assert!(r_bob.starts_with("HTTP/1.1 200") && r_bob.ends_with(body));
+        let r_eve = send_http(addr, &eve_get).await;
+        assert!(
+            r_eve.starts_with("HTTP/1.1 403"),
+            "expected 403 for ungranted Eve: {r_eve}"
+        );
+
+        // Revoke ONLY Alice -> Alice gets immediate HTTP 410 Gone, while Bob stays 200 OK!
         assert!(keyring.revoke_recipient_epoch("did:rq:alice", epoch_id));
-        let r_alice_revoked = send_http(addr, alice_get).await;
+        let r_alice_revoked = send_http(addr, &alice_get).await;
         assert!(
             r_alice_revoked.starts_with("HTTP/1.1 410"),
             "expected 410 Gone for revoked Alice: {r_alice_revoked}"
         );
-        let r_bob_still_ok = send_http(addr, bob_get).await;
+
+        // Attack A: Revoked Alice drops x-pqc-recipient-id / auth headers -> MUST be 401 (no owner fallback!)
+        let dropped_hdr_get = build_req("GET", "/share/claims/part-0.parquet", &[], "");
+        let r_dropped = send_http(addr, &dropped_hdr_get).await;
+        assert!(
+            r_dropped.starts_with("HTTP/1.1 401"),
+            "Dropping recipient header must return 401 Unauthorized: {r_dropped}"
+        );
+
+        // Attack B: Revoked Alice spoofs Bob's ID without Bob's signing key -> MUST be 401!
+        let spoof_no_sig = build_req(
+            "GET",
+            "/share/claims/part-0.parquet",
+            &[("x-pqc-recipient-id", "did:rq:bob".to_string())],
+            "",
+        );
+        let r_spoof_no_sig = send_http(addr, &spoof_no_sig).await;
+        assert!(
+            r_spoof_no_sig.starts_with("HTTP/1.1 401"),
+            "Unsigned spoofed x-pqc-recipient-id must return 401: {r_spoof_no_sig}"
+        );
+
+        // Attack C: Revoked Alice signs a request claiming Bob's ID using Alice's own key -> MUST be 401!
+        let alice_spoofing_bob = sign_s3_request_ml_dsa_65(
+            &alice_sig,
+            &Method::GET,
+            "share",
+            Some("claims/part-0.parquet"),
+            "did:rq:bob",
+            now,
+            None,
+        )
+        .unwrap();
+        let r_spoof_sig = send_http(
+            addr,
+            &build_req(
+                "GET",
+                "/share/claims/part-0.parquet",
+                &alice_spoofing_bob,
+                "",
+            ),
+        )
+        .await;
+        assert!(
+            r_spoof_sig.starts_with("HTTP/1.1 401"),
+            "Alice signing under Bob's recipient ID must return 401: {r_spoof_sig}"
+        );
+
+        // Attack D: Expired timestamp fails closed -> 401!
+        let expired_bob = sign_s3_request_ml_dsa_87(
+            &bob_sig,
+            &Method::GET,
+            "share",
+            Some("claims/part-0.parquet"),
+            "did:rq:bob",
+            now.saturating_sub(3600),
+            None,
+        )
+        .unwrap();
+        let r_expired = send_http(
+            addr,
+            &build_req("GET", "/share/claims/part-0.parquet", &expired_bob, ""),
+        )
+        .await;
+        assert!(
+            r_expired.starts_with("HTTP/1.1 401"),
+            "Expired signature must return 401: {r_expired}"
+        );
+
+        // Legitimate Bob still reads cleanly (200 OK)
+        let r_bob_still_ok = send_http(addr, &bob_get).await;
         assert!(
             r_bob_still_ok.starts_with("HTTP/1.1 200") && r_bob_still_ok.ends_with(body),
             "Bob must remain unaffected when Alice is revoked: {r_bob_still_ok}"
