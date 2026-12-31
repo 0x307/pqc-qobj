@@ -133,12 +133,22 @@ async fn put_object(
     }
 }
 
+fn extract_recipient_id(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get("x-pqc-recipient-id")
+        .or_else(|| headers.get("x-rq-recipient-id"))
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
 async fn get_object(
     State(state): State<GatewayState>,
     AxumPath((bucket, key)): AxumPath<(String, String)>,
     headers: HeaderMap,
 ) -> Response {
     let loc = object_path(&bucket, &key);
+    let recipient_id = extract_recipient_id(&headers);
     let req_range = headers
         .get(header::RANGE)
         .and_then(|v| v.to_str().ok())
@@ -149,7 +159,11 @@ async fn get_object(
         range: req_range,
         ..Default::default()
     };
-    match state.store.get_opts(&loc, opts).await {
+    match state
+        .store
+        .get_opts_for_recipient(&loc, opts, recipient_id)
+        .await
+    {
         Ok(res) => {
             let total_size = res.meta.size;
             let range = res.range.clone();
@@ -185,13 +199,19 @@ async fn get_object(
 async fn head_object(
     State(state): State<GatewayState>,
     AxumPath((bucket, key)): AxumPath<(String, String)>,
+    headers: HeaderMap,
 ) -> Response {
     let loc = object_path(&bucket, &key);
+    let recipient_id = extract_recipient_id(&headers);
     let opts = GetOptions {
         head: true,
         ..Default::default()
     };
-    match state.store.get_opts(&loc, opts).await {
+    match state
+        .store
+        .get_opts_for_recipient(&loc, opts, recipient_id)
+        .await
+    {
         Ok(res) => {
             let mut resp = StatusCode::OK.into_response();
             if let Ok(val) = HeaderValue::from_str(&res.meta.size.to_string()) {

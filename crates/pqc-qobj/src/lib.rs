@@ -20,8 +20,9 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 pub use batch_verify::{
-    ChunkBatchVerdict, CpuQobjChunkBatchVerifier, QobjChunkBatchVerifier, VerifiedAes256GcmChunk,
-    verify_chunks_batch_cpu,
+    ChunkBatchVerdict, CpuQobjChunkBatchVerifier, QobjChunkBatchVerifier,
+    QobjContainerBatchVerdict, QobjContainerFrameInput, VerifiedAes256GcmChunk,
+    verify_chunks_batch_cpu, verify_qobj_v2_frames_batch,
 };
 pub use codec::{
     FLAG_CHAIN_LEDGER, FLAG_CIPHER_AES256GCM, FLAG_COMPRESSED_LZ4, FLAG_DP_BUCKET_PAD,
